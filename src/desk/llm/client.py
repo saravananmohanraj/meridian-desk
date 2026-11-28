@@ -1,0 +1,280 @@
+from __future__ import annotations
+
+import json
+import random
+import sys
+import time
+from dataclasses import dataclass, field
+from typing import Any
+import boto3
+from botocore.config import Config as BotocoreConfig
+from botocore.exceptions import (
+    ClientError,
+    ConnectTimeoutError,
+    EndpointConnectionError,
+    NoCredentialsError,
+    ReadTimeoutError,
+)
+from openai import (
+    APIConnectionError,
+    APIStatusError,
+    APITimeoutError,
+    AuthenticationError,
+    InternalServerError,
+    OpenAI,
+    RateLimitError,
+)
+from desk.config import DEFAULT_SYSTEM_PROMPT, DeskConfig, estimate_cost_usd
+
+RETRYABLE_BEDROCK_CODES = {
+    "ThrottlingException",
+    "TooManyRequestsException",
+    "ModelTimeoutException",
+    "ServiceUnavailableException",
+    "InternalServerException",
+    "RequestTimeout",
+}
+
+class LLMError(RuntimeError):
+    """Clean operational error surfaced to the CLI when an LLM request fails."""
+
+class SimulatedTransientError(Exception):
+    """Used to verify retry and exponential backoff behavior deterministically."""
+
+@dataclass
+class LLMResponse:
+    text: str
+    input_tokens: int
+    output_tokens: int
+    latency_ms: float
+    cost_usd: float
+    model: str
+    provider: str
+    tool_calls: list[dict[str, Any]] = field(default_factory=list)
+
+    def format_footer(self) -> str:
+        return (
+            f"--- Usage: in={self.input_tokens} tok | out={self.output_tokens} tok | "
+            f"latency={self.latency_ms:.0f}ms ({self.latency_ms / 1000:.2f}s) | "
+            f"est_cost=${self.cost_usd:.6f} | model={self.provider}:{self.model} ---"
+        )
+
+class DeskLLMClient:
+    def __init__(
+        self,
+        config: DeskConfig,
+        max_attempts: int = 3,
+        base_backoff_seconds: float = 1.0,
+    ) -> None:
+        self.config = config
+        self.max_attempts = max_attempts
+        self.base_backoff_seconds = base_backoff_seconds
+
+    def ask(
+        self,
+        question: str,
+        system_prompt: str = DEFAULT_SYSTEM_PROMPT,
+        max_tokens: int = 1024,
+        temperature: float = 0.2,
+        simulate_failure: str | None = None,
+    ) -> LLMResponse:
+        messages = [{"role": "user", "content": question}]
+        return self.generate(
+            messages=messages,
+            system_prompt=system_prompt,
+            max_tokens=max_tokens,
+            temperature=temperature,
+            simulate_failure=simulate_failure,
+        )
+
+    def generate(
+        self,
+        messages: list[dict[str, Any]],
+        system_prompt: str = DEFAULT_SYSTEM_PROMPT,
+        max_tokens: int = 1024,
+        temperature: float = 0.2,
+        simulate_failure: str | None = None,
+    ) -> LLMResponse:
+        self._validate_credentials()
+        last_error_msg = "Unknown LLM error"
+
+        for attempt in range(1, self.max_attempts + 1):
+            t0 = time.perf_counter()
+            try:
+                if simulate_failure == "429":
+                    raise SimulatedTransientError("HTTP 429 Too Many Requests (simulated rate limit)")
+                if simulate_failure == "timeout":
+                    raise SimulatedTransientError("Request timed out waiting for upstream model (simulated)")
+
+                if self.config.provider == "bedrock":
+                    text, in_tok, out_tok = self._call_bedrock(
+                        messages=messages,
+                        system_prompt=system_prompt,
+                        max_tokens=max_tokens,
+                        temperature=temperature,
+                    )
+                else:
+                    text, in_tok, out_tok = self._call_azure(
+                        messages=messages,
+                        system_prompt=system_prompt,
+                        max_tokens=max_tokens,
+                        temperature=temperature,
+                    )
+
+                latency_ms = (time.perf_counter() - t0) * 1000.0
+                cost_usd = estimate_cost_usd(self.config.model, in_tok, out_tok)
+                return LLMResponse(
+                    text=text,
+                    input_tokens=in_tok,
+                    output_tokens=out_tok,
+                    latency_ms=latency_ms,
+                    cost_usd=cost_usd,
+                    model=self.config.model,
+                    provider=self.config.provider,
+                )
+
+            except Exception as exc:
+                is_retryable, reason = self._classify_exception(exc)
+                last_error_msg = reason
+                if not is_retryable:
+                    raise LLMError(
+                        f"Non-retryable {self.config.provider} error ({self.config.model}): {reason}"
+                    ) from exc
+
+                if attempt < self.max_attempts:
+                    delay = self.base_backoff_seconds * (2 ** (attempt - 1)) + random.uniform(0.05, 0.25)
+                    print(
+                        f"[Retry {attempt}/{self.max_attempts}] {reason} — retrying in {delay:.2f}s...",
+                        file=sys.stderr,
+                    )
+                    time.sleep(delay)
+                else:
+                    print(
+                        f"[Attempt {attempt}/{self.max_attempts}] {reason} — max retries exhausted.",
+                        file=sys.stderr,
+                    )
+
+        raise LLMError(
+            f"Desk request failed after {self.max_attempts} attempts "
+            f"[{self.config.provider}:{self.config.model}]: {last_error_msg}"
+        )
+
+    def _validate_credentials(self) -> None:
+        if self.config.provider == "bedrock":
+            if not (self.config.aws_access_key_id and self.config.aws_secret_access_key):
+                raise LLMError(
+                    "Missing AWS credentials. Set AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY in .env."
+                )
+        elif self.config.provider == "azure":
+            if not (self.config.azure_base_url and self.config.azure_api_key):
+                raise LLMError(
+                    "Missing Azure credentials. Set AZURE_OPENAI_BASE_URL and AZURE_OPENAI_API_KEY in .env."
+                )
+
+    def _call_bedrock(
+        self,
+        messages: list[dict[str, Any]],
+        system_prompt: str,
+        max_tokens: int,
+        temperature: float,
+    ) -> tuple[str, int, int]:
+        # Set botocore max_attempts=1 so our explicit 3-attempt loop controls backoff
+        boto_cfg = BotocoreConfig(
+            connect_timeout=self.config.timeout_seconds,
+            read_timeout=self.config.timeout_seconds,
+            retries={"max_attempts": 1, "mode": "standard"},
+        )
+        bedrock = boto3.client(
+            "bedrock-runtime",
+            region_name=self.config.aws_region,
+            aws_access_key_id=self.config.aws_access_key_id,
+            aws_secret_access_key=self.config.aws_secret_access_key,
+            config=boto_cfg,
+        )
+        payload: dict[str, Any] = {
+            "anthropic_version": "bedrock-2023-05-31",
+            "max_tokens": max_tokens,
+            "system": system_prompt,
+            "messages": messages,
+        }
+        response = bedrock.invoke_model(
+            modelId=self.config.model,
+            contentType="application/json",
+            accept="application/json",
+            body=json.dumps(payload),
+        )
+        body = json.loads(response["body"].read())
+        text_parts = [
+            block.get("text", "")
+            for block in body.get("content", [])
+            if block.get("type") == "text"
+        ]
+        usage = body.get("usage", {})
+        return (
+            "".join(text_parts).strip(),
+            int(usage.get("input_tokens", 0)),
+            int(usage.get("output_tokens", 0)),
+        )
+
+    def _call_azure(
+        self,
+        messages: list[dict[str, Any]],
+        system_prompt: str,
+        max_tokens: int,
+        temperature: float,
+    ) -> tuple[str, int, int]:
+        # Set max_retries=0 so OpenAI SDK does not mask our 3-attempt backoff
+        client = OpenAI(
+            base_url=self.config.azure_base_url,
+            api_key=self.config.azure_api_key,
+            timeout=self.config.timeout_seconds,
+            max_retries=0,
+        )
+        full_messages: list[dict[str, Any]] = [
+            {"role": "system", "content": system_prompt},
+            *messages,
+        ]
+        completion_budget = max(max_tokens, 256)
+        response = client.chat.completions.create(
+            model=self.config.model,
+            messages=full_messages,
+            max_completion_tokens=completion_budget,
+        )
+        text = (response.choices[0].message.content or "").strip() if response.choices else ""
+        in_tok = int(getattr(response.usage, "prompt_tokens", 0) or 0)
+        out_tok = int(getattr(response.usage, "completion_tokens", 0) or 0)
+        return text, in_tok, out_tok
+
+    @staticmethod
+    def _classify_exception(exc: Exception) -> tuple[bool, str]:
+        if isinstance(exc, SimulatedTransientError):
+            return True, str(exc)
+
+        # AWS Bedrock transient checks
+        if isinstance(exc, (ReadTimeoutError, ConnectTimeoutError, EndpointConnectionError)):
+            return True, f"Network/Timeout error: {exc}"
+        if isinstance(exc, NoCredentialsError):
+            return False, "AWS credentials not found"
+        if isinstance(exc, ClientError):
+            err = exc.response.get("Error", {})
+            code = err.get("Code", "Unknown")
+            msg = err.get("Message", str(exc))
+            http_status = exc.response.get("ResponseMetadata", {}).get("HTTPStatusCode", 0)
+            if code in RETRYABLE_BEDROCK_CODES or http_status in {429, 500, 502, 503, 504}:
+                return True, f"Bedrock {code} (HTTP {http_status}): {msg}"
+            return False, f"Bedrock {code} (HTTP {http_status}): {msg}"
+
+        # Azure / OpenAI transient checks
+        if isinstance(exc, RateLimitError):
+            return True, f"Rate limit (HTTP 429): {exc.message}"
+        if isinstance(exc, (APITimeoutError, APIConnectionError)):
+            return True, f"Connection/Timeout error: {exc}"
+        if isinstance(exc, InternalServerError):
+            return True, f"Server error (HTTP {exc.status_code}): {exc.message}"
+        if isinstance(exc, AuthenticationError):
+            return False, f"Authentication failed (HTTP 401/403): {exc.message}"
+        if isinstance(exc, APIStatusError):
+            retryable = exc.status_code in {408, 429, 500, 502, 503, 504}
+            return retryable, f"API HTTP {exc.status_code}: {exc.message}"
+
+        return False, str(exc)
