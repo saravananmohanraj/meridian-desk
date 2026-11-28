@@ -1,4 +1,5 @@
 from __future__ import annotations
+import copy
 import json
 import random
 import sys
@@ -37,6 +38,17 @@ RETRYABLE_BEDROCK_CODES = {
     "RequestTimeout",
 }
 
+STRIP_SCHEMA_KEYS = {
+    "default",
+    "title",
+    "minimum",
+    "maximum",
+    "exclusiveMinimum",
+    "exclusiveMaximum",
+    "minItems",
+    "maxItems",
+}
+
 def estimate_token_count(text: str) -> int:
     if not text:
         return 0
@@ -45,6 +57,29 @@ def estimate_token_count(text: str) -> int:
         return len(enc.encode(text))
     except Exception:
         return max(1, len(text) // 4)
+
+def to_strict_json_schema(raw_schema: dict[str, Any]) -> dict[str, Any]:
+    """Normalize a Pydantic JSON Schema so Bedrock and Azure strict json_schema both accept it."""
+    schema = copy.deepcopy(raw_schema)
+
+    def _transform(node: Any) -> Any:
+        if isinstance(node, dict):
+            if "$ref" in node:
+                return {"$ref": node["$ref"]}
+
+            cleaned = {k: _transform(v) for k, v in node.items() if k not in STRIP_SCHEMA_KEYS}
+            if cleaned.get("type") == "object" or "properties" in cleaned:
+                props = cleaned.get("properties", {})
+                cleaned["type"] = "object"
+                cleaned["properties"] = props
+                cleaned["required"] = list(props.keys())
+                cleaned["additionalProperties"] = False
+            return cleaned
+        if isinstance(node, list):
+            return [_transform(item) for item in node]
+        return node
+
+    return _transform(schema)
 
 
 class LLMError(RuntimeError):
@@ -153,6 +188,61 @@ class DeskLLMClient:
             f"[{self.config.provider}:{self.config.model}]: {last_error_msg}"
         )
 
+    def generate_structured(
+        self,
+        messages: list[dict[str, Any]],
+        schema_name: str,
+        json_schema: dict[str, Any],
+        system_prompt: str = DEFAULT_SYSTEM_PROMPT,
+        max_tokens: int = 1024,
+        temperature: float = 0.0,
+    ) -> LLMResponse:
+        """Invoke provider-native structured output / schema enforcement mode."""
+        self._validate_credentials()
+        strict_schema = to_strict_json_schema(json_schema)
+        last_error_msg = "Unknown structured output error"
+
+        for attempt in range(1, self.max_attempts + 1):
+            t0 = time.perf_counter()
+            try:
+                if self.config.provider == "bedrock":
+                    text, in_tok, out_tok = self._call_bedrock_structured(
+                        messages=messages,
+                        schema_name=schema_name,
+                        strict_schema=strict_schema,
+                        system_prompt=system_prompt,
+                        max_tokens=max_tokens,
+                        temperature=temperature,
+                    )
+                else:
+                    text, in_tok, out_tok = self._call_azure_structured(
+                        messages=messages,
+                        schema_name=schema_name,
+                        strict_schema=strict_schema,
+                        system_prompt=system_prompt,
+                        max_tokens=max_tokens,
+                    )
+
+                latency_ms = (time.perf_counter() - t0) * 1000.0
+                cost_usd = estimate_cost_usd(self.config.model, in_tok, out_tok)
+                return LLMResponse(
+                    text=text,
+                    input_tokens=in_tok,
+                    output_tokens=out_tok,
+                    latency_ms=latency_ms,
+                    cost_usd=cost_usd,
+                    model=self.config.model,
+                    provider=self.config.provider,
+                )
+
+            except Exception as exc:
+                last_error_msg = self._handle_retry_or_raise(exc, attempt)
+
+        raise LLMError(
+            f"Desk structured request failed after {self.max_attempts} attempts "
+            f"[{self.config.provider}:{self.config.model}]: {last_error_msg}"
+        )
+
     def stream_generate(
         self,
         messages: list[dict[str, Any]],
@@ -208,6 +298,18 @@ class DeskLLMClient:
             f"Desk streaming request failed after {self.max_attempts} attempts "
             f"[{self.config.provider}:{self.config.model}]: {last_error_msg}"
         )
+
+    @staticmethod
+    def _strip_json_fences(raw: str) -> str:
+        text = raw.strip()
+        if text.startswith("```"):
+            lines = text.splitlines()
+            if lines and lines[0].startswith("```"):
+                lines = lines[1:]
+            if lines and lines[-1].strip() == "```":
+                lines = lines[:-1]
+            text = "\n".join(lines).strip()
+        return text
 
     def _handle_retry_or_raise(self, exc: Exception, attempt: int) -> str:
         is_retryable, reason = self._classify_exception(exc)
@@ -289,6 +391,96 @@ class DeskLLMClient:
             int(usage.get("input_tokens", 0)),
             int(usage.get("output_tokens", 0)),
         )
+
+    def _call_bedrock_structured(
+        self,
+        messages: list[dict[str, Any]],
+        schema_name: str,
+        strict_schema: dict[str, Any],
+        system_prompt: str,
+        max_tokens: int,
+        temperature: float,
+    ) -> tuple[str, int, int]:
+        bedrock = self._make_bedrock_client()
+
+        # 1) Try native JSON Schema structured output (output_config)
+        native_payload: dict[str, Any] = {
+            "anthropic_version": "bedrock-2023-05-31",
+            "max_tokens": max_tokens,
+            "system": system_prompt,
+            "messages": messages,
+            "output_config": {
+                "format": {
+                    "type": "json_schema",
+                    "schema": strict_schema,
+                }
+            },
+        }
+        try:
+            response = bedrock.invoke_model(
+                modelId=self.config.model,
+                contentType="application/json",
+                accept="application/json",
+                body=json.dumps(native_payload),
+            )
+            body = json.loads(response["body"].read())
+            usage = body.get("usage", {})
+            in_tok = int(usage.get("input_tokens", 0))
+            out_tok = int(usage.get("output_tokens", 0))
+            text_parts = [
+                block.get("text", "")
+                for block in body.get("content", [])
+                if block.get("type") == "text"
+            ]
+            return self._strip_json_fences("".join(text_parts)), in_tok, out_tok
+        except ClientError as exc:
+            err_code = exc.response.get("Error", {}).get("Code", "")
+            if err_code != "ValidationException":
+                raise
+
+        # 2) Fallback: schema-typed tool with tool_choice="auto" (claude-sonnet-5-5 disallows "tool"/"any")
+        tool_system = (
+            f"{system_prompt}\n\n"
+            f"IMPORTANT: Return your final answer exclusively by calling the `{schema_name}` tool "
+            "with arguments strictly matching its JSON schema. Do not reply with plain prose."
+        )
+        tool_payload: dict[str, Any] = {
+            "anthropic_version": "bedrock-2023-05-31",
+            "max_tokens": max_tokens,
+            "system": tool_system,
+            "messages": messages,
+            "tools": [
+                {
+                    "name": schema_name,
+                    "description": f"Emit structured payload strictly conforming to {schema_name}.",
+                    "input_schema": strict_schema,
+                }
+            ],
+            "tool_choice": {"type": "auto"},
+        }
+        response = bedrock.invoke_model(
+            modelId=self.config.model,
+            contentType="application/json",
+            accept="application/json",
+            body=json.dumps(tool_payload),
+        )
+        body = json.loads(response["body"].read())
+        usage = body.get("usage", {})
+        in_tok = int(usage.get("input_tokens", 0))
+        out_tok = int(usage.get("output_tokens", 0))
+
+        for block in body.get("content", []):
+            if block.get("type") == "tool_use" and block.get("name") == schema_name:
+                tool_input = block.get("input", {})
+                serialized = (
+                    tool_input
+                    if isinstance(tool_input, str)
+                    else json.dumps(tool_input, ensure_ascii=False)
+                )
+                return serialized, in_tok, out_tok
+
+        text_parts = [b.get("text", "") for b in body.get("content", []) if b.get("type") == "text"]
+        return self._strip_json_fences("".join(text_parts)), in_tok, out_tok
 
     def _stream_bedrock(
         self,
@@ -380,6 +572,56 @@ class DeskLLMClient:
         in_tok = int(getattr(response.usage, "prompt_tokens", 0) or 0)
         out_tok = int(getattr(response.usage, "completion_tokens", 0) or 0)
         return text, in_tok, out_tok
+
+    def _call_azure_structured(
+        self,
+        messages: list[dict[str, Any]],
+        schema_name: str,
+        strict_schema: dict[str, Any],
+        system_prompt: str,
+        max_tokens: int,
+    ) -> tuple[str, int, int]:
+        client = OpenAI(
+            base_url=self.config.azure_base_url,
+            api_key=self.config.azure_api_key,
+            timeout=self.config.timeout_seconds,
+            max_retries=0,
+        )
+        full_messages: list[dict[str, Any]] = [
+            {"role": "system", "content": system_prompt},
+            *messages,
+        ]
+        completion_budget = max(max_tokens, 512)
+        try:
+            response = client.chat.completions.create(
+                model=self.config.model,
+                messages=full_messages,  # type: ignore[arg-type]
+                max_completion_tokens=completion_budget,
+                response_format={
+                    "type": "json_schema",
+                    "json_schema": {
+                        "name": schema_name,
+                        "strict": True,
+                        "schema": strict_schema,
+                    },
+                },
+            )
+        except BadRequestError:
+            schema_prompt = (
+                f"{system_prompt}\n\nReturn ONLY raw JSON conforming strictly to this schema:\n"
+                f"{json.dumps(strict_schema)}"
+            )
+            response = client.chat.completions.create(
+                model=self.config.model,
+                messages=[{"role": "system", "content": schema_prompt}, *messages],  # type: ignore[arg-type]
+                max_completion_tokens=completion_budget,
+                response_format={"type": "json_object"},
+            )
+
+        text = (response.choices[0].message.content or "").strip() if response.choices else ""
+        in_tok = int(getattr(response.usage, "prompt_tokens", 0) or 0)
+        out_tok = int(getattr(response.usage, "completion_tokens", 0) or 0)
+        return self._strip_json_fences(text), in_tok, out_tok
 
     def _stream_azure(
         self,
