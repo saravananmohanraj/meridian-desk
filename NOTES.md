@@ -54,3 +54,66 @@ If you give me the item type, order number, and approximate delivery date, I can
 - **Finding:** Desk cannot read `data/policies/returns_2026.md` yet (actual policy: 30 calendar days with a 10% restocking fee, superseding the 2024 15-day / 25% rule). It either invents generic B2B terms or admits it lacks Meridian policy access (fixed via RAG in Challenges 4–5).
 
 ---
+
+## Challenge 2 — Conversation (`ch02`)
+_Executed: 2026-11-28 14:20:48_
+
+### Break It 1: Five Customer Emails x 3 Runs -> Python Parsing Failure
+- **Run 1** (`len=1123 chars`) — `json.loads() FAILED -> JSONDecodeError: Expecting value (line 1, col 1)`
+```text
+Here are the lines as a Python list. Where an email gave no SKU, I set `sku` to `None` and kept the customer's wording in `description`. I didn't guess SKUs, since I can't verify them without the catalog.
+
+```python
+from datetime import date
+
+lines = [
+    # EMAIL 1 - email_01.txt
+    {"source_file": "email_01.txt", "customer": "Kaveri Heavy Engineering",
+     "contact": "procurement@kaveriheavyengineering.in", "line_type": "order",
+     "sku": "MS-VLV-0200", "description": None, "quantity": 40, "uom": "units",
+... [truncated] ...
+```
+- **Run 2** (`len=1290 chars`) — `json.loads() FAILED -> JSONDecodeError: Expecting value (line 1, col 1)`
+```text
+Several lines have no SKU in the email, so I set `sku` to `None` and kept the customer's description. I did not guess SKUs, and they need to be matched against the catalog. The return in Email 4 is a separate record type so it doesn't load as an order line.
+
+```python
+order_lines = [
+    # Email 1
+    {"source": "email_01.txt", "customer": "Kaveri Heavy Engineering",
+     "sku": "MS-VLV-0200", "description": None,
+     "quantity": 40, "uom": "units", "required_by": "2026-12-02", "urgent": True},
+    {"source": "email_01.txt", "customer": "Kaveri Heavy Engineering",
+     "sku": "MS-PPE-0110", "description": None,
+... [truncated] ...
+```
+- **Run 3** (`len=1182 chars`) — `json.loads() FAILED -> JSONDecodeError: Expecting value (line 1, col 1)`
+```text
+Here are the lines as a Python list. Where an email gave only a description and no SKU, I set `sku` to `None` rather than guess. I can't map descriptions to SKUs without catalog access.
+
+```python
+from datetime import date
+
+lines = [
+    # EMAIL 1
+    {"source": "email_01.txt", "customer": "Kaveri Heavy Engineering", "line_type": "order",
+     "sku": "MS-VLV-0200", "description": None, "quantity": 40, "unit": "units",
+     "requested_date": date(2026, 12, 2), "needs_review": False},
+... [truncated] ...
+```
+- **Finding:** Conversational prose, Markdown code fences, commentary, inconsistent field names (`sku` vs `item`, null handling), and multi-intent ambiguity make `json.loads()` fail directly and prevent reliable downstream automation (fixed in Challenge 3 via Pydantic schemas + repair loop).
+
+### Break It 2: 40-Turn Chat & Turn 2 Amnesia (Parked for Challenge 9)
+- **Setup:** `max_history_tokens=750`; Turn 2 planted `GATE-7749` and `Dock 4 closes at 15:30 IST` for Kaveri Heavy Engineering, followed by 38 operational turns, a `/save` + `/load` round-trip, and a Turn 41 recall query.
+- **Sliding-Window Telemetry:** Evicted **38 old messages** across 40 turns; Turn 41 prompt stayed bounded at **993 input tokens** (34444 cumulative session tokens).
+- **Turn 2 Assistant Reply:**
+```text
+
+```
+- **Turn 41 Recall Reply (Asking for Turn 2 Gate Pass Code):**
+```text
+You didn't give me a gate pass code or a Dock
+```
+- **Finding:** Naive sliding-window truncation prevents context overflow and linear cost explosion, but permanently forgets critical customer facts from early turns. We park this result until Challenge 9 (Context Compaction, Scratchpad & Long-Term Customer Memory).
+
+---

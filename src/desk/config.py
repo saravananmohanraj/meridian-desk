@@ -13,6 +13,17 @@ DEFAULT_SYSTEM_PROMPT = (
     "Give clear, concise, operational answers."
 )
 
+CHAT_SYSTEM_PROMPT = (
+    "You are Desk, the B2B customer-operations assistant for Meridian Supply Co., "
+    "an industrial distributor of valves, pumps, fasteners, PPE, piping, sensors, "
+    "electrical gear, and hazardous goods.\n"
+    "Tone: Direct, helpful, professional, and operationally precise.\n"
+    "Strict Grounding Rule: If you do not know an answer, or if answering requires "
+    "Meridian internal policies, live inventory, order records, or earlier conversation "
+    "details that are not present in this chat, explicitly say that you don't know. "
+    "Never invent SKUs, prices, order statuses, or policy terms."
+)
+
 # Estimated USD per 1,000,000 tokens (input_usd, output_usd)
 MODEL_PRICING_PER_1M: dict[str, tuple[float, float]] = {
     "claude-sonnet": (3.00, 15.00),
@@ -44,6 +55,7 @@ class DeskConfig:
     model: str
     data_dir: Path
     timeout_seconds: float
+    max_history_tokens: int
     aws_region: str
     aws_access_key_id: str
     aws_secret_access_key: str
@@ -56,6 +68,7 @@ class DeskConfig:
         provider_override: str | None = None,
         model_override: str | None = None,
         timeout_override: float | None = None,
+        max_history_tokens_override: int | None = None,
     ) -> DeskConfig:
         env_provider = os.getenv("DESK_PROVIDER", "bedrock").strip().lower()
         provider = (provider_override or env_provider).strip().lower()
@@ -87,6 +100,11 @@ class DeskConfig:
             if timeout_override is not None
             else float(os.getenv("DESK_TIMEOUT_SECONDS", "30"))
         )
+        max_history_tokens = (
+            max_history_tokens_override
+            if max_history_tokens_override is not None
+            else int(os.getenv("DESK_MAX_HISTORY_TOKENS", "4000"))
+        )
 
         aws_region = (
             os.getenv("AWS_REGION")
@@ -99,6 +117,7 @@ class DeskConfig:
             model=model,
             data_dir=data_dir,
             timeout_seconds=timeout_seconds,
+            max_history_tokens=max_history_tokens,
             aws_region=aws_region,
             aws_access_key_id=os.getenv("AWS_ACCESS_KEY_ID", "").strip(),
             aws_secret_access_key=os.getenv("AWS_SECRET_ACCESS_KEY", "").strip(),

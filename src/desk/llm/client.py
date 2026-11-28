@@ -1,12 +1,13 @@
 from __future__ import annotations
-
 import json
 import random
 import sys
 import time
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
 import boto3
+import tiktoken
 from botocore.config import Config as BotocoreConfig
 from botocore.exceptions import (
     ClientError,
@@ -20,6 +21,7 @@ from openai import (
     APIStatusError,
     APITimeoutError,
     AuthenticationError,
+    BadRequestError,
     InternalServerError,
     OpenAI,
     RateLimitError,
@@ -34,6 +36,16 @@ RETRYABLE_BEDROCK_CODES = {
     "InternalServerException",
     "RequestTimeout",
 }
+
+def estimate_token_count(text: str) -> int:
+    if not text:
+        return 0
+    try:
+        enc = tiktoken.get_encoding("cl100k_base")
+        return len(enc.encode(text))
+    except Exception:
+        return max(1, len(text) // 4)
+
 
 class LLMError(RuntimeError):
     """Clean operational error surfaced to the CLI when an LLM request fails."""
@@ -134,30 +146,89 @@ class DeskLLMClient:
                 )
 
             except Exception as exc:
-                is_retryable, reason = self._classify_exception(exc)
-                last_error_msg = reason
-                if not is_retryable:
-                    raise LLMError(
-                        f"Non-retryable {self.config.provider} error ({self.config.model}): {reason}"
-                    ) from exc
-
-                if attempt < self.max_attempts:
-                    delay = self.base_backoff_seconds * (2 ** (attempt - 1)) + random.uniform(0.05, 0.25)
-                    print(
-                        f"[Retry {attempt}/{self.max_attempts}] {reason} — retrying in {delay:.2f}s...",
-                        file=sys.stderr,
-                    )
-                    time.sleep(delay)
-                else:
-                    print(
-                        f"[Attempt {attempt}/{self.max_attempts}] {reason} — max retries exhausted.",
-                        file=sys.stderr,
-                    )
+                last_error_msg = self._handle_retry_or_raise(exc, attempt)
 
         raise LLMError(
             f"Desk request failed after {self.max_attempts} attempts "
             f"[{self.config.provider}:{self.config.model}]: {last_error_msg}"
         )
+
+    def stream_generate(
+        self,
+        messages: list[dict[str, Any]],
+        system_prompt: str = DEFAULT_SYSTEM_PROMPT,
+        max_tokens: int = 1024,
+        temperature: float = 0.2,
+        on_token: Callable[[str], None] | None = None,
+        simulate_failure: str | None = None,
+    ) -> LLMResponse:
+        self._validate_credentials()
+        last_error_msg = "Unknown streaming error"
+
+        for attempt in range(1, self.max_attempts + 1):
+            t0 = time.perf_counter()
+            try:
+                if simulate_failure == "429":
+                    raise SimulatedTransientError("HTTP 429 Too Many Requests (simulated rate limit)")
+                if simulate_failure == "timeout":
+                    raise SimulatedTransientError("Request timed out waiting for upstream model (simulated)")
+
+                if self.config.provider == "bedrock":
+                    text, in_tok, out_tok = self._stream_bedrock(
+                        messages=messages,
+                        system_prompt=system_prompt,
+                        max_tokens=max_tokens,
+                        temperature=temperature,
+                        on_token=on_token,
+                    )
+                else:
+                    text, in_tok, out_tok = self._stream_azure(
+                        messages=messages,
+                        system_prompt=system_prompt,
+                        max_tokens=max_tokens,
+                        on_token=on_token,
+                    )
+
+                latency_ms = (time.perf_counter() - t0) * 1000.0
+                cost_usd = estimate_cost_usd(self.config.model, in_tok, out_tok)
+                return LLMResponse(
+                    text=text,
+                    input_tokens=in_tok,
+                    output_tokens=out_tok,
+                    latency_ms=latency_ms,
+                    cost_usd=cost_usd,
+                    model=self.config.model,
+                    provider=self.config.provider,
+                )
+
+            except Exception as exc:
+                last_error_msg = self._handle_retry_or_raise(exc, attempt)
+
+        raise LLMError(
+            f"Desk streaming request failed after {self.max_attempts} attempts "
+            f"[{self.config.provider}:{self.config.model}]: {last_error_msg}"
+        )
+
+    def _handle_retry_or_raise(self, exc: Exception, attempt: int) -> str:
+        is_retryable, reason = self._classify_exception(exc)
+        if not is_retryable:
+            raise LLMError(
+                f"Non-retryable {self.config.provider} error ({self.config.model}): {reason}"
+            ) from exc
+
+        if attempt < self.max_attempts:
+            delay = self.base_backoff_seconds * (2 ** (attempt - 1)) + random.uniform(0.05, 0.25)
+            print(
+                f"\n[Retry {attempt}/{self.max_attempts}] {reason} — retrying in {delay:.2f}s...",
+                file=sys.stderr,
+            )
+            time.sleep(delay)
+        else:
+            print(
+                f"\n[Attempt {attempt}/{self.max_attempts}] {reason} — max retries exhausted.",
+                file=sys.stderr,
+            )
+        return reason
 
     def _validate_credentials(self) -> None:
         if self.config.provider == "bedrock":
@@ -171,6 +242,20 @@ class DeskLLMClient:
                     "Missing Azure credentials. Set AZURE_OPENAI_BASE_URL and AZURE_OPENAI_API_KEY in .env."
                 )
 
+    def _make_bedrock_client(self) -> Any:
+        boto_cfg = BotocoreConfig(
+            connect_timeout=self.config.timeout_seconds,
+            read_timeout=self.config.timeout_seconds,
+            retries={"max_attempts": 1, "mode": "standard"},
+        )
+        return boto3.client(
+            "bedrock-runtime",
+            region_name=self.config.aws_region,
+            aws_access_key_id=self.config.aws_access_key_id,
+            aws_secret_access_key=self.config.aws_secret_access_key,
+            config=boto_cfg,
+        )
+
     def _call_bedrock(
         self,
         messages: list[dict[str, Any]],
@@ -178,19 +263,8 @@ class DeskLLMClient:
         max_tokens: int,
         temperature: float,
     ) -> tuple[str, int, int]:
-        # Set botocore max_attempts=1 so our explicit 3-attempt loop controls backoff
-        boto_cfg = BotocoreConfig(
-            connect_timeout=self.config.timeout_seconds,
-            read_timeout=self.config.timeout_seconds,
-            retries={"max_attempts": 1, "mode": "standard"},
-        )
-        bedrock = boto3.client(
-            "bedrock-runtime",
-            region_name=self.config.aws_region,
-            aws_access_key_id=self.config.aws_access_key_id,
-            aws_secret_access_key=self.config.aws_secret_access_key,
-            config=boto_cfg,
-        )
+        bedrock = self._make_bedrock_client()
+        # Omit temperature: claude-sonnet-5-5 on Bedrock rejects deprecated temperature param
         payload: dict[str, Any] = {
             "anthropic_version": "bedrock-2023-05-31",
             "max_tokens": max_tokens,
@@ -216,6 +290,68 @@ class DeskLLMClient:
             int(usage.get("output_tokens", 0)),
         )
 
+    def _stream_bedrock(
+        self,
+        messages: list[dict[str, Any]],
+        system_prompt: str,
+        max_tokens: int,
+        temperature: float,
+        on_token: Callable[[str], None] | None,
+    ) -> tuple[str, int, int]:
+        bedrock = self._make_bedrock_client()
+        # Omit temperature: claude-sonnet-5-5 on Bedrock rejects deprecated temperature param
+        payload: dict[str, Any] = {
+            "anthropic_version": "bedrock-2023-05-31",
+            "max_tokens": max_tokens,
+            "system": system_prompt,
+            "messages": messages,
+        }
+        response = bedrock.invoke_model_with_response_stream(
+            modelId=self.config.model,
+            contentType="application/json",
+            accept="application/json",
+            body=json.dumps(payload),
+        )
+        chunks: list[str] = []
+        in_tok = 0
+        out_tok = 0
+
+        for event in response.get("body", []):
+            chunk_obj = event.get("chunk")
+            if not chunk_obj:
+                continue
+            data = json.loads(chunk_obj["bytes"].decode("utf-8"))
+            event_type = data.get("type")
+
+            if event_type == "message_start":
+                usage = data.get("message", {}).get("usage", {})
+                in_tok = int(usage.get("input_tokens", in_tok) or in_tok)
+            elif event_type == "content_block_delta":
+                delta = data.get("delta", {})
+                if delta.get("type") == "text_delta":
+                    piece = delta.get("text", "")
+                    if piece:
+                        chunks.append(piece)
+                        if on_token:
+                            on_token(piece)
+            elif event_type == "message_delta":
+                usage = data.get("usage", {})
+                out_tok = int(usage.get("output_tokens", out_tok) or out_tok)
+
+            metrics = data.get("amazon-bedrock-invocationMetrics")
+            if metrics:
+                in_tok = in_tok or int(metrics.get("inputTokenCount", 0) or 0)
+                out_tok = out_tok or int(metrics.get("outputTokenCount", 0) or 0)
+
+        full_text = "".join(chunks).strip()
+        if in_tok == 0:
+            in_tok = estimate_token_count(system_prompt) + sum(
+                estimate_token_count(str(m.get("content", ""))) for m in messages
+            )
+        if out_tok == 0:
+            out_tok = estimate_token_count(full_text)
+        return full_text, in_tok, out_tok
+
     def _call_azure(
         self,
         messages: list[dict[str, Any]],
@@ -237,13 +373,73 @@ class DeskLLMClient:
         completion_budget = max(max_tokens, 256)
         response = client.chat.completions.create(
             model=self.config.model,
-            messages=full_messages,
+            messages=full_messages,  # type: ignore[arg-type]
             max_completion_tokens=completion_budget,
         )
         text = (response.choices[0].message.content or "").strip() if response.choices else ""
         in_tok = int(getattr(response.usage, "prompt_tokens", 0) or 0)
         out_tok = int(getattr(response.usage, "completion_tokens", 0) or 0)
         return text, in_tok, out_tok
+
+    def _stream_azure(
+        self,
+        messages: list[dict[str, Any]],
+        system_prompt: str,
+        max_tokens: int,
+        on_token: Callable[[str], None] | None,
+    ) -> tuple[str, int, int]:
+        client = OpenAI(
+            base_url=self.config.azure_base_url,
+            api_key=self.config.azure_api_key,
+            timeout=self.config.timeout_seconds,
+            max_retries=0,
+        )
+        full_messages: list[dict[str, Any]] = [
+            {"role": "system", "content": system_prompt},
+            *messages,
+        ]
+        completion_budget = max(max_tokens, 256)
+        try:
+            stream = client.chat.completions.create(
+                model=self.config.model,
+                messages=full_messages,  # type: ignore[arg-type]
+                max_completion_tokens=completion_budget,
+                stream=True,
+                stream_options={"include_usage": True},
+            )
+        except BadRequestError:
+            stream = client.chat.completions.create(
+                model=self.config.model,
+                messages=full_messages,  # type: ignore[arg-type]
+                max_completion_tokens=completion_budget,
+                stream=True,
+            )
+
+        chunks: list[str] = []
+        in_tok = 0
+        out_tok = 0
+
+        for chunk in stream:
+            if getattr(chunk, "choices", None):
+                delta = chunk.choices[0].delta
+                piece = getattr(delta, "content", None) or ""
+                if piece:
+                    chunks.append(piece)
+                    if on_token:
+                        on_token(piece)
+            usage = getattr(chunk, "usage", None)
+            if usage is not None:
+                in_tok = int(getattr(usage, "prompt_tokens", 0) or in_tok)
+                out_tok = int(getattr(usage, "completion_tokens", 0) or out_tok)
+
+        full_text = "".join(chunks).strip()
+        if in_tok == 0:
+            in_tok = estimate_token_count(system_prompt) + sum(
+                estimate_token_count(str(m.get("content", ""))) for m in messages
+            )
+        if out_tok == 0:
+            out_tok = estimate_token_count(full_text)
+        return full_text, in_tok, out_tok
 
     @staticmethod
     def _classify_exception(exc: Exception) -> tuple[bool, str]:
