@@ -1,0 +1,10 @@
+.env
+*hackathon*.csv
+*.pem
+__pycache__/
+.venv/
+*.egg-info/
+data/chroma/
+data/sessions/
+data/outbox/
+data/output/

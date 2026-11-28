@@ -1,0 +1,154 @@
+{
+  "catalog_count": 200,
+  "orders_count": 500,
+  "policies_count": 12,
+  "emails_count": 30,
+  "gold_labeled_emails_count": 15,
+  "contradictory_policies": [
+    "returns_2024.md",
+    "returns_2026.md"
+  ],
+  "table_policies": [
+    "bulk_pricing.md",
+    "hazardous_goods.md"
+  ],
+  "planted_pricing_mismatches": [
+    {
+      "order_id": "MS-10018",
+      "customer": "Coromandel Marine Supplies",
+      "sku": "MS-ELC-0225",
+      "catalog_unit_price": 4810.0,
+      "billed_unit_price": 5531.5,
+      "quantity": 23,
+      "discrepancy_total": 16594.5
+    },
+    {
+      "order_id": "MS-10064",
+      "customer": "Kaveri Heavy Engineering",
+      "sku": "MS-VLV-0286",
+      "catalog_unit_price": 7185.0,
+      "billed_unit_price": 6107.25,
+      "quantity": 4,
+      "discrepancy_total": -4311.0
+    },
+    {
+      "order_id": "MS-10112",
+      "customer": "Sahyadri Infrastructure",
+      "sku": "MS-PIP-0191",
+      "catalog_unit_price": 4330.0,
+      "billed_unit_price": 5196.0,
+      "quantity": 6,
+      "discrepancy_total": 5196.0
+    },
+    {
+      "order_id": "MS-10159",
+      "customer": "Konkan Fabrication Pvt Ltd",
+      "sku": "MS-PIP-0137",
+      "catalog_unit_price": 3965.0,
+      "billed_unit_price": 4440.8,
+      "quantity": 19,
+      "discrepancy_total": 9040.2
+    },
+    {
+      "order_id": "MS-10203",
+      "customer": "Vanguard Automations",
+      "sku": "MS-PMP-0122",
+      "catalog_unit_price": 19310.0,
+      "billed_unit_price": 16992.8,
+      "quantity": 13,
+      "discrepancy_total": -30123.6
+    },
+    {
+      "order_id": "MS-10247",
+      "customer": "Godavari Steel & Alloys",
+      "sku": "MS-PMP-0122",
+      "catalog_unit_price": 19310.0,
+      "billed_unit_price": 24137.5,
+      "quantity": 23,
+      "discrepancy_total": 111032.5
+    },
+    {
+      "order_id": "MS-10291",
+      "customer": "Coromandel Marine Supplies",
+      "sku": "MS-PIP-0249",
+      "catalog_unit_price": 1965.0,
+      "billed_unit_price": 1572.0,
+      "quantity": 13,
+      "discrepancy_total": -5109.0
+    },
+    {
+      "order_id": "MS-10338",
+      "customer": "Coromandel Marine Supplies",
+      "sku": "MS-PMP-0210",
+      "catalog_unit_price": 8825.0,
+      "billed_unit_price": 10413.5,
+      "quantity": 3,
+      "discrepancy_total": 4765.5
+    },
+    {
+      "order_id": "MS-10384",
+      "customer": "Sahyadri Infrastructure",
+      "sku": "MS-PIP-0146",
+      "catalog_unit_price": 1740.0,
+      "billed_unit_price": 1566.0,
+      "quantity": 7,
+      "discrepancy_total": -1218.0
+    },
+    {
+      "order_id": "MS-10441",
+      "customer": "Deccan Precision Works",
+      "sku": "MS-PMP-0227",
+      "catalog_unit_price": 9070.0,
+      "billed_unit_price": 11791.0,
+      "quantity": 10,
+      "discrepancy_total": 27210.0
+    }
+  ],
+  "planted_policy_violations": [
+    {
+      "order_id": "MS-10045",
+      "customer": "Kaveri Heavy Engineering",
+      "sku": "MS-HAZ-0305",
+      "carrier": "SkyJet Air Express",
+      "violation": "Class 3/8 Hazardous Goods shipped via prohibited air freight carrier SkyJet Air Express"
+    },
+    {
+      "order_id": "MS-10130",
+      "customer": "Vanguard Automations",
+      "sku": "MS-HAZ-0300",
+      "carrier": "SkyJet Air Express",
+      "violation": "Class 3/8 Hazardous Goods shipped via prohibited air freight carrier SkyJet Air Express"
+    },
+    {
+      "order_id": "MS-10225",
+      "customer": "Bharat Petrochem Ltd",
+      "sku": "MS-HAZ-0305",
+      "carrier": "SkyJet Air Express",
+      "violation": "Class 3/8 Hazardous Goods shipped via prohibited air freight carrier SkyJet Air Express"
+    },
+    {
+      "order_id": "MS-10360",
+      "customer": "Aravalli Mining Corp",
+      "sku": "MS-HAZ-0300",
+      "carrier": "SkyJet Air Express",
+      "violation": "Class 3/8 Hazardous Goods shipped via prohibited air freight carrier SkyJet Air Express"
+    },
+    {
+      "order_id": "MS-10410",
+      "customer": "Godavari Steel & Alloys",
+      "sku": "MS-HAZ-0300",
+      "carrier": "SkyJet Air Express",
+      "violation": "Class 3/8 Hazardous Goods shipped via prohibited air freight carrier SkyJet Air Express"
+    }
+  ],
+  "apex_delayed_orders": [
+    "MS-10105",
+    "MS-10210",
+    "MS-10315"
+  ],
+  "test_orders": [
+    "MS-10498",
+    "MS-10499",
+    "MS-10500"
+  ]
+}

@@ -1,0 +1,28 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "desk"
+version = "0.1.0"
+description = "Meridian Supply Co. Customer Operations Agent (AI-First Challenge 2026)"
+readme = "NOTES.md"
+requires-python = ">=3.11"
+dependencies = [
+    "boto3>=1.35.0",
+    "openai>=1.60.0",
+    "pydantic>=2.10.0",
+    "python-dotenv>=1.0.1",
+    "typer>=0.15.0",
+    "rich>=13.9.0",
+    "tiktoken>=0.8.0",
+    "chromadb>=0.6.0",
+    "rank-bm25>=0.2.2",
+    "sentence-transformers>=3.3.0",
+]
+
+[project.scripts]
+desk = "desk.cli:app"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/desk"]

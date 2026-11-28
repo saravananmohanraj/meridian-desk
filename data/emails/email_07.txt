@@ -1,0 +1,4 @@
+From: procurement@vanguardautomations.in
+Customer: Vanguard Automations
+Subject: Wrong contactor ordered — return + replacement order
+We need to return 3 unopened MS-SEN-0510 sensors and place a fresh order for 6 units of the 40-amp 3-phase motor contactor by 2026-12-04.

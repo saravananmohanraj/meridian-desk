@@ -1,0 +1,4 @@
+From: ops@vanguardautomations.in
+Customer: Vanguard Automations
+Subject: Invoice price mismatch on MS-10018
+Your invoice on MS-10018 charged above catalog price. Please audit and credit the difference immediately.
