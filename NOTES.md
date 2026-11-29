@@ -350,3 +350,107 @@ not in the documents
 - **Finding:** RAG is strictly read-only—it can retrieve cancellation rules (`order_cancellation.md`), but it cannot query or mutate `orders.db` (fixed via Tool Calling in Challenge 6).
 
 ---
+
+## Challenge 6 — Tool Calling (`ch06`)
+_Executed: 2026-11-29 22:57:26_
+
+### Done-When Proofs: Live DB Lookup, Multi-Tool Calculator & Structured Error Handling
+- **1. Live `orders.db` Lookup (`MS-10422`):** Tools called: `get_order({"order_id": "MS-10422"})` -> `OK` (4.0ms)
+````text
+Order MS-10422 is delayed and hasn't shipped yet.
+
+**Status**
+- **Customer:** Kaveri Heavy Engineering
+- **Ordered:** 2026-11-14
+- **Promised:** 2026-11-19
+- **Shipped:** Not yet
+- **Days past promised date:** 10
+- **Warehouse note:** "Awaiting Pune regional hub dock dispatch."
+
+**Carrier:** BlueDart Industrial
+
+**Items**
+| SKU | Product | Qty | Unit price (INR) | Line total (INR) |
+|---|---|---|---|---|
+| MS-VLV-0200 | 2-Inch Brass Ball Valve | 20 | 1,875 | 37,500 |
+| MS-PPE-0110 | Heavy-Duty Nitrile Chemical Gloves (Box of 50) | 10 | 680 | 6,800 |
+
+**Order total:** ₹44,300
+
+The delay is more than 5 days. I can look up the SLA credit policy and work out what credit applies if you'd like.
+````
+- **2. Simultaneous Multi-Tool + Safe AST Calculator (`340 * ₹1,875` @ 12% off):** Tools called: `search_policies({"query": "bulk pricing discount tiers"})` -> `OK` (11591.0ms), `calculate({"expression": "340 * 1875"})` -> `OK` (0.1ms), `calculate({"expression": "340 * 1875 * 0.12"})` -> `OK` (0.1ms), `calculate({"expression": "340 * 1875 * (1 - 0.12)"})` -> `OK` (0.1ms), `check_stock({"sku": "MS-VLV-0200"})` -> `OK` (0.9ms)
+````text
+**Bulk pricing policy**
+- 340 units of one SKU falls in TIER-4 (250 to 499 units). That tier gets a 12% discount, is approved automatically, and allows Net 30 or Net 45 terms. The quarterly rebate cap is ₹25,000. [bulk_pricing.md#4]
+- Tiers apply per SKU on a single confirmed PO going to one plant. [bulk_pricing.md#2]
+- They can't be stacked with negotiated rate contracts, clearance markdowns, or SLA delay credits. [bulk_pricing.md#3]
+- Amounts are in INR and exclude GST. [bulk_pricing.md#3]
+- The policy is POL-PRC-2026, effective 2026-01-15. It doesn't supersede an earlier policy.
+
+**Calculation for MS-VLV-0200, 340 units at ₹1,875**
+- Gross subtotal: ₹6,37,500.00
+- 12% discount: **₹76,500.00**
+- Final net total: **₹5,61,000.00**, before GST
+
+**Current stock**
+- MS-VLV-0200 (2-Inch Brass Ball Valve) has **420 units in stock**.
+- The catalog price is ₹1,875.00, which matches the price you quoted.
+- 420 units covers the 340 you need, and 80 would be left over.
+````
+- **3. Graceful Unknown Order (`MS-99999`) & Guarded Tool Failures:** Tools called: `get_order({"order_id": "MS-99999"})` -> `ORDER_NOT_FOUND` (1.9ms)
+  - AST Injection Guard (`__import__('os')...`): `{"ok": false, "error_code": "UNSAFE_EXPRESSION", "tool": "calculate", "message": "Function 'Attribute' is forbidden. Allowed functions: round, min, max, abs."}`
+  - Schema Validation Guard (`wrong_param`): `{"ok": false, "error_code": "INVALID_ARGUMENTS", "tool": "get_order", "message": "Schema validation failed for 'get_order': 2 validation errors for GetOrderArgs\norder_id\n  Field required [type=missing, input_value={'wrong_param': 123}, input_type=dict]\n    For further information visit https://errors.pydantic.dev/2.14/v/missing\nwrong_param\n  Extra inputs are not permitted [type=extra_forbidden, input_value=123, input_type=int]\n    For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden"}`
+````text
+I couldn't find order MS-99999 in Meridian's orders database, so I can't give you a status or location for it.
+
+- **Check the ID.** Order IDs look like MS-10xxx, so a typo is possible. Send me the ID again if you have a different one.
+- **Search by company.** Tell me the customer's company name and I can list their orders, including delayed or shipped ones, and find the right one.
+````
+
+### Break It: Multi-Step Dependent Task on a Single-Round Tool Runner
+- **Prompt:** `"For every Apex Industries order delayed more than 5 days, check whether the items are back in stock and draft an apology quoting the right policy clause."`
+- **Round 1 Tools Executed Simultaneously:** `list_orders({"customer": "Apex Industries", "status": "delayed", "limit": 50})` -> `OK` (9.4ms), `search_policies({"query": "shipping delay more than 5 days SLA credit"})` -> `OK` (808.5ms)
+- **Dependent Round 2 Tool Calls Requested by Model (Unreachable in 1-Round Runner):**
+  - `get_order({"order_id": "MS-10315"})` -> **BLOCKED (Round 2 not allowed in Ch06)**
+  - `get_order({"order_id": "MS-10210"})` -> **BLOCKED (Round 2 not allowed in Ch06)**
+  - `get_order({"order_id": "MS-10105"})` -> **BLOCKED (Round 2 not allowed in Ch06)**
+- **Desk Final Single-Round Output:**
+````text
+I couldn't finish this. I identified the delayed Apex Industries orders and the governing policy clause. I couldn't check stock, because the tool-call limit for this session ran out before I could fetch the order line items. So I haven't drafted the final apologies, because the policy requires them to list which SKUs are back in stock.
+
+**Apex Industries orders delayed more than 5 days (all three qualify)**
+
+| Order | Days past promised | Carrier | Total (INR) | Note on file |
+|---|---|---|---|---|
+| MS-10315 | 9 | BlueDart Industrial | 32,400 | Carrier pickup was missed. The note says items are now in stock at the Mumbai warehouse. |
+| MS-10210 | 11 | TCI Express Ground | 28,200 | Waiting on a 40A motor contactor restock. |
+| MS-10105 | 13 | Gati Surface Cargo | 54,125 | A backordered stainless gate valve is delaying shipment. |
+
+None of the three has shipped.
+
+**Governing policy**
+
+POL-SHP-2026 Section 4.2, effective 2026-03-10, covers orders delayed beyond 5 days [shipping_and_delays.md#3]. No older policy is listed as superseded. It requires three things:
+1. Operations must check live stock for every line-item SKU on the order.
+2. Desk must draft a formal apology citing POL-SHP-2026 Section 4.2. The apology must list which SKUs are back in stock for immediate split-dispatch. It must also list which SKUs are still awaiting factory replenishment.
+3. The customer gets a 5% SLA delay credit, capped at ₹5,000 per order, applied to the invoice when the order ships.
+
+Overdue shipments of more than five days also need operational triage within 1 hour [sla_enterprise.md#2]. SLA delay credits can't be combined with bulk-tier discounts [bulk_pricing.md#3].
+
+**Steps I couldn't complete**
+1. I haven't pulled line items (SKUs and quantities) for MS-10315, MS-10210 and MS-10105 with `get_order`.
+2. I haven't run `check_stock` on any SKU. The notes suggest the contactor on MS-10210 and the gate valve on MS-10105 may still be out of stock. They also suggest MS-10315 is in stock. These are warehouse notes, not live stock results, so don't quote them to the customer.
+3. I haven't calculated the credits with `calculate`. Each credit is 5% of the order total, capped at ₹5,000. Going by the order totals, MS-10315 and MS-10210 would come to roughly ₹1,620 and ₹1,410, and MS-10105 would be around ₹2,706. These are unconfirmed estimates.
+4. I haven't written the three apology drafts.
+
+If you ask me to continue in a new session, I'll fetch the three orders and check stock on every SKU. I'll then calculate the credits and write the apologies citing POL-SHP-2026 Section 4.2.
+````
+- **Finding:** This task requires a **4-stage dependent chain** where each step's arguments come from the previous step's output:
+  1. `list_orders(customer='Apex Industries', status='delayed')` + `search_policies(...)` -> discovers `MS-10105`, `MS-10210`, `MS-10315` and Policy `POL-SHP-2026 Section 4.2`.
+  2. `get_order('MS-10105')`, `get_order('MS-10210')`, `get_order('MS-10315')` -> discovers the 6 line-item SKUs on those delayed orders.
+  3. `check_stock(sku)` across all 6 SKUs -> discovers `MS-VLV-0150` (`stock=0`) and `MS-ELC-0220` (`stock=0`) are out of stock while `MS-VLV-0200`, `MS-FST-0080`, `MS-PMP-0450`, and `MS-PPE-0110` are in stock.
+  4. `draft_email(...)` -> writes the formal apology and split-dispatch notice to `outbox/`.
+  Hard-coding that sequence in Python would make *us* the planner for one narrow prompt. Challenge 7 solves this generally with an autonomous ReAct agent loop and stop budgets.
+
+---

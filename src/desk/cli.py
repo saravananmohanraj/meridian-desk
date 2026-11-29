@@ -1,7 +1,8 @@
 from __future__ import annotations
 
+import json
 import sys
-from typing import Annotated
+from typing import Annotated, Any
 
 import typer
 from rich.console import Console
@@ -25,6 +26,7 @@ from desk.rag.retriever import (
     answer_with_advanced_rag,
     answer_with_naive_rag,
 )
+from desk.tools.runner import ToolCallRecord, ToolRegistry, run_single_tool_turn
 
 
 def _configure_windows_utf8() -> None:
@@ -67,6 +69,57 @@ def _print_debug_chunks(chunks: list[RetrievedChunk], rewritten_query: str | Non
         sup_tag = f"[Supersedes {ch.supersedes_note}] " if ch.supersedes_note else ""
         preview = (sup_tag + " ".join(ch.text.splitlines()))[:88] + "..."
         table.add_row(str(rank), ch.chunk_id, eff_dt, score_col, rerank_col, preview)
+    console.print(table)
+
+
+def _print_tool_trace(
+    executed: list[ToolCallRecord],
+    blocked: list[dict[str, Any]],
+    detailed: bool = False,
+) -> None:
+    if not executed and not blocked:
+        return
+
+    if not detailed:
+        summary = ", ".join(
+            f"{r.name}({'OK' if r.ok else r.error_code})" for r in executed
+        )
+        typer.secho(f"[Tools Round 1]: {summary}", fg=typer.colors.YELLOW)
+        if blocked:
+            b_names = ", ".join(str(b.get("name")) for b in blocked)
+            typer.secho(f"[Blocked Round 2]: {b_names} (single-round limit)", fg=typer.colors.RED)
+        return
+
+    console = Console()
+    table = Table(title="Challenge 6 — Single-Round Tool Execution Trace")
+    table.add_column("#", justify="right")
+    table.add_column("Tool", style="bold yellow")
+    table.add_column("Arguments")
+    table.add_column("Status", justify="center")
+    table.add_column("Latency", justify="right", style="cyan")
+    table.add_column("Result Preview")
+
+    for idx, rec in enumerate(executed, start=1):
+        status_str = "OK" if rec.ok else f"ERR:{rec.error_code}"
+        preview = rec.result_json[:90] + ("..." if len(rec.result_json) > 90 else "")
+        table.add_row(
+            str(idx),
+            rec.name,
+            json.dumps(rec.arguments, ensure_ascii=False),
+            status_str,
+            f"{rec.latency_ms:.1f}ms",
+            preview,
+        )
+
+    for b_tc in blocked:
+        table.add_row(
+            "-",
+            str(b_tc.get("name")),
+            json.dumps(b_tc.get("arguments", {}), ensure_ascii=False),
+            "BLOCKED (Round 2)",
+            "-",
+            "Not executed: Challenge 6 allows 1 round of tools only.",
+        )
     console.print(table)
 
 
@@ -126,7 +179,7 @@ def ingest_command(
 
 @app.command("ask")
 def ask_command(
-    question: Annotated[str, typer.Argument(help="Question to send to Desk.")],
+    question: Annotated[str, typer.Argument(help="Question or command to send to Desk.")],
     provider: Annotated[
         str | None,
         typer.Option("--provider", "-p", help="Override LLM provider ('bedrock' or 'azure')."),
@@ -141,19 +194,23 @@ def ask_command(
     ] = None,
     top_k: Annotated[
         int,
-        typer.Option("--top-k", "-k", help="Number of chunks to keep after reranking."),
+        typer.Option("--top-k", "-k", help="Number of chunks to keep in --rag-only mode."),
     ] = 5,
+    rag_only: Annotated[
+        bool,
+        typer.Option("--rag-only", help="Run static RAG without Challenge 6 tools."),
+    ] = False,
     rag_mode: Annotated[
         str,
-        typer.Option("--rag-mode", help="RAG mode: 'advanced' (Ch05 default) or 'naive' (Ch04)."),
+        typer.Option("--rag-mode", help="RAG mode when --rag-only is set: 'advanced' or 'naive'."),
     ] = "advanced",
     debug: Annotated[
         bool,
-        typer.Option("--debug", help="Print retrieved chunks, RRF, and reranker scores."),
+        typer.Option("--debug", help="Print detailed tool execution or retrieved chunk tables."),
     ] = False,
     no_rag: Annotated[
         bool,
-        typer.Option("--no-rag", help="Bypass RAG lookup and call raw LLM directly."),
+        typer.Option("--no-rag", help="Bypass both tools and RAG and call raw LLM directly."),
     ] = False,
     simulate_failure: Annotated[
         str | None,
@@ -163,7 +220,7 @@ def ask_command(
         ),
     ] = None,
 ) -> None:
-    """Answer a question using Advanced Hybrid + Reranked RAG with inline citations."""
+    """Answer an operations query using single-round Tool Calling (orders, catalog, stock, calc, policies)."""
     if simulate_failure and simulate_failure not in {"429", "timeout"}:
         typer.secho(
             "Error: --simulate-failure must be either '429' or 'timeout'.",
@@ -173,6 +230,10 @@ def ask_command(
         raise typer.Exit(code=2)
 
     rewritten_q: str | None = None
+    chunks: list[RetrievedChunk] = []
+    executed_tools: list[ToolCallRecord] = []
+    blocked_tools: list[dict[str, Any]] = []
+
     try:
         cfg = DeskConfig.from_env(
             provider_override=provider,
@@ -183,29 +244,42 @@ def ask_command(
 
         if no_rag:
             response = client.ask(question=question, simulate_failure=simulate_failure)
-            chunks: list[RetrievedChunk] = []
-        elif rag_mode.strip().lower() == "naive":
-            naive_ret = NaiveRAGRetriever(data_dir=cfg.data_dir)
-            response, chunks = answer_with_naive_rag(
-                client=client,
-                retriever=naive_ret,
-                question=question,
-                top_k=top_k,
-                simulate_failure=simulate_failure,
-            )
+        elif rag_only:
+            if rag_mode.strip().lower() == "naive":
+                naive_ret = NaiveRAGRetriever(data_dir=cfg.data_dir)
+                response, chunks = answer_with_naive_rag(
+                    client=client,
+                    retriever=naive_ret,
+                    question=question,
+                    top_k=top_k,
+                    simulate_failure=simulate_failure,
+                )
+            else:
+                adv_ret = AdvancedRAGRetriever(data_dir=cfg.data_dir)
+                response, chunks, rewritten_q = answer_with_advanced_rag(
+                    client=client,
+                    retriever=adv_ret,
+                    question=question,
+                    top_k=top_k,
+                    simulate_failure=simulate_failure,
+                )
         else:
-            adv_ret = AdvancedRAGRetriever(data_dir=cfg.data_dir)
-            response, chunks, rewritten_q = answer_with_advanced_rag(
+            registry = ToolRegistry(data_dir=cfg.data_dir)
+            outcome = run_single_tool_turn(
                 client=client,
-                retriever=adv_ret,
+                registry=registry,
                 question=question,
-                top_k=top_k,
                 simulate_failure=simulate_failure,
             )
+            response = outcome.response
+            executed_tools = outcome.executed_calls
+            blocked_tools = outcome.blocked_followup_calls
     except (ValueError, LLMError) as err:
         typer.secho(f"Error: {err}", fg=typer.colors.RED, err=True)
         raise typer.Exit(code=1)
 
+    if executed_tools or blocked_tools:
+        _print_tool_trace(executed=executed_tools, blocked=blocked_tools, detailed=debug)
     if debug and chunks:
         _print_debug_chunks(chunks, rewritten_query=rewritten_q)
 
@@ -249,20 +323,24 @@ def chat_command(
         str | None,
         typer.Option("--load", help="Optional session name to preload on startup."),
     ] = None,
+    rag_only: Annotated[
+        bool,
+        typer.Option("--rag-only", help="Use static RAG without Challenge 6 tools in chat."),
+    ] = False,
     rag_mode: Annotated[
         str,
-        typer.Option("--rag-mode", help="RAG mode in chat: 'advanced' (default) or 'naive'."),
+        typer.Option("--rag-mode", help="RAG mode when --rag-only is set: 'advanced' or 'naive'."),
     ] = "advanced",
     no_rag: Annotated[
         bool,
-        typer.Option("--no-rag", help="Disable RAG retrieval during chat."),
+        typer.Option("--no-rag", help="Disable both tools and RAG during chat."),
     ] = False,
     debug: Annotated[
         bool,
-        typer.Option("--debug", help="Print rewritten query and retrieved chunks each turn."),
+        typer.Option("--debug", help="Print detailed tool traces or retrieved chunks each turn."),
     ] = False,
 ) -> None:
-    """Start an interactive streaming conversation with Desk."""
+    """Start an interactive conversation with Desk (with single-round Tool Calling enabled)."""
     try:
         cfg = DeskConfig.from_env(
             provider_override=provider,
@@ -275,18 +353,24 @@ def chat_command(
         raise typer.Exit(code=1)
 
     retriever: AdvancedRAGRetriever | NaiveRAGRetriever | None = None
-    rag_label = "RAG OFF"
+    tool_registry: ToolRegistry | None = None
+    mode_label = "Tools & RAG OFF"
+
     if not no_rag:
-        if rag_mode.strip().lower() == "naive":
-            cand_naive = NaiveRAGRetriever(data_dir=cfg.data_dir)
-            if cand_naive.count() > 0:
-                retriever = cand_naive
-                rag_label = f"Naive RAG ON ({cand_naive.count()} chunks)"
+        if rag_only:
+            if rag_mode.strip().lower() == "naive":
+                cand_naive = NaiveRAGRetriever(data_dir=cfg.data_dir)
+                if cand_naive.count() > 0:
+                    retriever = cand_naive
+                    mode_label = f"Naive RAG ON ({cand_naive.count()} chunks)"
+            else:
+                cand_adv = AdvancedRAGRetriever(data_dir=cfg.data_dir)
+                if cand_adv.count() > 0:
+                    retriever = cand_adv
+                    mode_label = f"Advanced RAG ON ({cand_adv.count()} chunks)"
         else:
-            cand_adv = AdvancedRAGRetriever(data_dir=cfg.data_dir)
-            if cand_adv.count() > 0:
-                retriever = cand_adv
-                rag_label = f"Advanced RAG ON ({cand_adv.count()} chunks, rewrite+hybrid+rerank)"
+            tool_registry = ToolRegistry(data_dir=cfg.data_dir)
+            mode_label = f"Tools ON ({len(tool_registry.definitions)} tools, single-round)"
 
     sessions_dir = cfg.data_dir / "sessions"
     session = ChatSession(
@@ -295,10 +379,11 @@ def chat_command(
         max_history_tokens=cfg.max_history_tokens,
         retriever=retriever,
         rag_top_k=5 if isinstance(retriever, AdvancedRAGRetriever) else 4,
+        tool_registry=tool_registry,
     )
 
     typer.secho(
-        f"Desk Chat Online [{cfg.provider}:{cfg.model}] | window={cfg.max_history_tokens} tok | {rag_label}\n"
+        f"Desk Chat Online [{cfg.provider}:{cfg.model}] | window={cfg.max_history_tokens} tok | {mode_label}\n"
         "Commands: /reset | /save <name> | /load <name> | /paste | /quit",
         fg=typer.colors.GREEN,
     )
@@ -379,6 +464,12 @@ def chat_command(
                 on_token=lambda piece: print(piece, end="", flush=True),
             )
             print()
+            if turn_result.tool_records or turn_result.blocked_followup_calls:
+                _print_tool_trace(
+                    executed=turn_result.tool_records,
+                    blocked=turn_result.blocked_followup_calls,
+                    detailed=debug,
+                )
             if debug and turn_result.retrieved_chunks:
                 _print_debug_chunks(
                     turn_result.retrieved_chunks,

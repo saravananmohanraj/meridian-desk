@@ -6,11 +6,14 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from desk.config import CHAT_SYSTEM_PROMPT
 from desk.llm.client import DeskLLMClient, LLMResponse, estimate_token_count
 from desk.rag.retriever import AdvancedRAGRetriever, NaiveRAGRetriever, RetrievedChunk
+
+if TYPE_CHECKING:
+    from desk.tools.runner import ToolCallRecord, ToolRegistry
 
 
 def _sanitize_session_name(raw_name: str) -> str:
@@ -34,6 +37,8 @@ class TurnResult:
     cumulative_cost_usd: float
     retrieved_chunks: list[RetrievedChunk] = field(default_factory=list)
     rewritten_query: str = ""
+    tool_records: list[ToolCallRecord] = field(default_factory=list)
+    blocked_followup_calls: list[dict[str, Any]] = field(default_factory=list)
 
     @property
     def turn_total_tokens(self) -> int:
@@ -50,10 +55,13 @@ class TurnResult:
         rag_note = (
             f" | rag_chunks={len(self.retrieved_chunks)}" if self.retrieved_chunks else ""
         )
+        tool_note = (
+            f" | tools_called={len(self.tool_records)}" if self.tool_records else ""
+        )
         line_turn = (
             f"--- Turn {self.turn_number}: in={self.response.input_tokens} tok | "
             f"out={self.response.output_tokens} tok | turn_total={self.turn_total_tokens} tok | "
-            f"latency={self.response.latency_ms / 1000:.2f}s{rag_note}{window_note} ---"
+            f"latency={self.response.latency_ms / 1000:.2f}s{tool_note}{rag_note}{window_note} ---"
         )
         line_total = (
             f"--- Running Total: in={self.cumulative_input_tokens} tok | "
@@ -73,6 +81,7 @@ class ChatSession:
         max_history_tokens: int = 4000,
         retriever: AdvancedRAGRetriever | NaiveRAGRetriever | None = None,
         rag_top_k: int = 5,
+        tool_registry: ToolRegistry | None = None,
     ) -> None:
         self.client = client
         self.sessions_dir = sessions_dir
@@ -80,6 +89,7 @@ class ChatSession:
         self.max_history_tokens = max_history_tokens
         self.retriever = retriever
         self.rag_top_k = rag_top_k
+        self.tool_registry = tool_registry
         self.messages: list[dict[str, str]] = []
         self.turn_count = 0
         self.cumulative_input_tokens = 0
@@ -118,52 +128,73 @@ class ChatSession:
         self,
         user_input: str,
         on_token: Callable[[str], None] | None = None,
-        max_tokens: int = 1024,
+        max_tokens: int = 1536,
         temperature: float = 0.2,
     ) -> TurnResult:
         prior_history = [dict(m) for m in self.messages]
         self.messages.append({"role": "user", "content": user_input})
         dropped = self.trim_history()
+        trimmed_prior = [dict(m) for m in self.messages[:-1]]
 
-        outbound_messages = [dict(m) for m in self.messages]
-        active_system_prompt = self.system_prompt
         retrieved_chunks: list[RetrievedChunk] = []
         rewritten_query = user_input
-
-        if self.retriever is not None:
-            from desk.rag.retriever import RAG_SYSTEM_PROMPT, format_rag_user_prompt
-
-            if isinstance(self.retriever, AdvancedRAGRetriever):
-                retrieved_chunks, rewritten_query = self.retriever.retrieve(
-                    query=user_input,
-                    top_k=self.rag_top_k,
-                    chat_history=prior_history if prior_history else None,
-                    llm_client=self.client,
-                )
-            else:
-                retrieved_chunks = self.retriever.retrieve(query=user_input, top_k=self.rag_top_k)
-
-            outbound_messages[-1] = {
-                "role": "user",
-                "content": format_rag_user_prompt(
-                    question=rewritten_query,
-                    chunks=retrieved_chunks,
-                ),
-            }
-            active_system_prompt = RAG_SYSTEM_PROMPT
+        tool_records: list[ToolCallRecord] = []
+        blocked_followups: list[dict[str, Any]] = []
 
         try:
-            response = self.client.stream_generate(
-                messages=outbound_messages,
-                system_prompt=active_system_prompt,
-                max_tokens=max_tokens,
-                temperature=temperature,
-                on_token=on_token,
-            )
-            if self.retriever is not None:
-                from desk.rag.retriever import normalize_rag_reply
+            if self.tool_registry is not None:
+                from desk.tools.runner import run_single_tool_turn
 
-                response.text = normalize_rag_reply(response.text)
+                outcome = run_single_tool_turn(
+                    client=self.client,
+                    registry=self.tool_registry,
+                    question=user_input,
+                    prior_history=trimmed_prior,
+                    max_tokens=max_tokens,
+                    temperature=0.0,
+                )
+                response = outcome.response
+                tool_records = outcome.executed_calls
+                blocked_followups = outcome.blocked_followup_calls
+                if on_token and response.text:
+                    on_token(response.text)
+            else:
+                outbound_messages = [dict(m) for m in self.messages]
+                active_system_prompt = self.system_prompt
+
+                if self.retriever is not None:
+                    from desk.rag.retriever import RAG_SYSTEM_PROMPT, format_rag_user_prompt
+
+                    if isinstance(self.retriever, AdvancedRAGRetriever):
+                        retrieved_chunks, rewritten_query = self.retriever.retrieve(
+                            query=user_input,
+                            top_k=self.rag_top_k,
+                            chat_history=prior_history if prior_history else None,
+                            llm_client=self.client,
+                        )
+                    else:
+                        retrieved_chunks = self.retriever.retrieve(query=user_input, top_k=self.rag_top_k)
+
+                    outbound_messages[-1] = {
+                        "role": "user",
+                        "content": format_rag_user_prompt(
+                            question=rewritten_query,
+                            chunks=retrieved_chunks,
+                        ),
+                    }
+                    active_system_prompt = RAG_SYSTEM_PROMPT
+
+                response = self.client.stream_generate(
+                    messages=outbound_messages,
+                    system_prompt=active_system_prompt,
+                    max_tokens=max_tokens,
+                    temperature=temperature,
+                    on_token=on_token,
+                )
+                if self.retriever is not None:
+                    from desk.rag.retriever import normalize_rag_reply
+
+                    response.text = normalize_rag_reply(response.text)
         except Exception:
             if self.messages and self.messages[-1].get("role") == "user":
                 self.messages.pop()
@@ -185,6 +216,8 @@ class ChatSession:
             cumulative_cost_usd=self.cumulative_cost_usd,
             retrieved_chunks=retrieved_chunks,
             rewritten_query=rewritten_query,
+            tool_records=tool_records,
+            blocked_followup_calls=blocked_followups,
         )
 
     def reset(self) -> None:
