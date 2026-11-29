@@ -14,6 +14,9 @@ from desk.llm.extractor import (
     extract_email_with_repair,
     run_batch_extraction,
 )
+from desk.rag.indexer import ingest_policies_naive
+from desk.rag.retriever import NaiveRAGRetriever, RetrievedChunk, answer_with_naive_rag
+
 
 def _configure_windows_utf8() -> None:
     for stream in (sys.stdout, sys.stderr):
@@ -32,6 +35,57 @@ def main() -> None:
     """Meridian Supply Co. operations CLI."""
     _configure_windows_utf8()
 
+def _print_debug_chunks(chunks: list[RetrievedChunk]) -> None:
+    console = Console()
+    table = Table(title="Retrieved Context Chunks (Top-K)")
+    table.add_column("Rank", justify="right")
+    table.add_column("Chunk ID", style="bold yellow")
+    table.add_column("Cosine Sim", justify="right", style="cyan")
+    table.add_column("Tokens", justify="right")
+    table.add_column("Preview")
+
+    for rank, ch in enumerate(chunks, start=1):
+        preview = " ".join(ch.text.splitlines())[:95] + "..."
+        table.add_row(
+            str(rank),
+            ch.chunk_id,
+            f"{ch.similarity:.4f}",
+            str(ch.metadata.get("token_count", "?")),
+            preview,
+        )
+    console.print(table)
+
+@app.command("ingest")
+def ingest_command(
+    chunk_size: Annotated[
+        int,
+        typer.Option("--chunk-size", help="Target token size per fixed chunk."),
+    ] = 500,
+    chunk_overlap: Annotated[
+        int,
+        typer.Option("--chunk-overlap", help="Token overlap between consecutive chunks."),
+    ] = 50,
+) -> None:
+    """Load policies/*.md, split into ~500-token chunks (50 overlap), and upsert idempotently."""
+    try:
+        cfg = DeskConfig.from_env()
+        stats = ingest_policies_naive(
+            data_dir=cfg.data_dir,
+            chunk_size=chunk_size,
+            chunk_overlap=chunk_overlap,
+        )
+    except (FileNotFoundError, ValueError) as err:
+        typer.secho(f"Ingest error: {err}", fg=typer.colors.RED, err=True)
+        raise typer.Exit(code=1)
+
+    typer.secho(
+        f"Ingest Complete [{stats.collection_name}] -> "
+        f"files={stats.files_processed} | chunks_built={stats.chunks_built} | "
+        f"count_before={stats.count_before} | upserted={stats.upserted_count} | "
+        f"stale_deleted={stats.stale_deleted} | count_after={stats.count_after}",
+        fg=typer.colors.GREEN,
+    )
+
 @app.command("ask")
 def ask_command(
     question: Annotated[str, typer.Argument(help="Question to send to Desk.")],
@@ -47,6 +101,18 @@ def ask_command(
         float | None,
         typer.Option("--timeout", help="Per-attempt network timeout in seconds."),
     ] = None,
+    top_k: Annotated[
+        int,
+        typer.Option("--top-k", "-k", help="Number of policy chunks to retrieve."),
+    ] = 4,
+    debug: Annotated[
+        bool,
+        typer.Option("--debug", help="Print retrieved chunks and similarity scores."),
+    ] = False,
+    no_rag: Annotated[
+        bool,
+        typer.Option("--no-rag", help="Bypass RAG vector lookup and call raw LLM directly."),
+    ] = False,
     simulate_failure: Annotated[
         str | None,
         typer.Option(
@@ -55,7 +121,7 @@ def ask_command(
         ),
     ] = None,
 ) -> None:
-    """Send a single stateless question to Desk and print the reply with usage stats."""
+    """Answer a question grounded in Meridian policy chunks with inline citations."""
     if simulate_failure and simulate_failure not in {"429", "timeout"}:
         typer.secho(
             "Error: --simulate-failure must be either '429' or 'timeout'.",
@@ -71,10 +137,25 @@ def ask_command(
             timeout_override=timeout,
         )
         client = DeskLLMClient(config=cfg, max_attempts=3, base_backoff_seconds=1.0)
-        response = client.ask(question=question, simulate_failure=simulate_failure)
+
+        if no_rag:
+            response = client.ask(question=question, simulate_failure=simulate_failure)
+            chunks: list[RetrievedChunk] = []
+        else:
+            retriever = NaiveRAGRetriever(data_dir=cfg.data_dir)
+            response, chunks = answer_with_naive_rag(
+                client=client,
+                retriever=retriever,
+                question=question,
+                top_k=top_k,
+                simulate_failure=simulate_failure,
+            )
     except (ValueError, LLMError) as err:
         typer.secho(f"Error: {err}", fg=typer.colors.RED, err=True)
         raise typer.Exit(code=1)
+
+    if debug and chunks:
+        _print_debug_chunks(chunks)
 
     typer.echo(response.text)
     typer.echo("")
@@ -114,6 +195,14 @@ def chat_command(
         str | None,
         typer.Option("--load", help="Optional session name to preload on startup."),
     ] = None,
+    no_rag: Annotated[
+        bool,
+        typer.Option("--no-rag", help="Disable Naive RAG policy retrieval during chat."),
+    ] = False,
+    debug: Annotated[
+        bool,
+        typer.Option("--debug", help="Print retrieved chunks on every chat turn."),
+    ] = False,
 ) -> None:
     """Start an interactive streaming conversation with Desk."""
     try:
@@ -127,15 +216,23 @@ def chat_command(
         typer.secho(f"Error: {err}", fg=typer.colors.RED, err=True)
         raise typer.Exit(code=1)
 
+    retriever: NaiveRAGRetriever | None = None
+    if not no_rag:
+        candidate_retriever = NaiveRAGRetriever(data_dir=cfg.data_dir)
+        if candidate_retriever.count() > 0:
+            retriever = candidate_retriever
+
     sessions_dir = cfg.data_dir / "sessions"
     session = ChatSession(
         client=client,
         sessions_dir=sessions_dir,
         max_history_tokens=cfg.max_history_tokens,
+        retriever=retriever,
     )
 
+    rag_mode = f"Naive RAG ON (top_k=4, {retriever.count()} chunks)" if retriever else "RAG OFF"
     typer.secho(
-        f"Desk Chat Online [{cfg.provider}:{cfg.model}] | window={cfg.max_history_tokens} tok\n"
+        f"Desk Chat Online [{cfg.provider}:{cfg.model}] | window={cfg.max_history_tokens} tok | {rag_mode}\n"
         "Commands: /reset | /save <name> | /load <name> | /paste | /quit",
         fg=typer.colors.GREEN,
     )
@@ -216,6 +313,8 @@ def chat_command(
                 on_token=lambda piece: print(piece, end="", flush=True),
             )
             print()
+            if debug and turn_result.retrieved_chunks:
+                _print_debug_chunks(turn_result.retrieved_chunks)
             typer.secho(turn_result.format_turn_stats(), fg=typer.colors.CYAN)
         except LLMError as err:
             print()

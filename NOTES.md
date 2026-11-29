@@ -176,3 +176,102 @@ If you send me the policy text or the order details, I can help work out eligibi
 - **Finding:** Without retrieval over `data/policies/`, the model either invents wrong restocking fees with zero citations or admits total ignorance of Meridian policy (fixed via RAG in Challenge 4).
 
 ---
+
+## Challenge 4 — Naive RAG (`ch04`)
+_Executed: 2026-11-29 19:29:45_
+
+### Idempotency Check (`desk ingest` x 2)
+- **Run 1:** `files=12`, `chunks=18`, `count_after=18`
+- **Run 2:** `count_before=18`, `upserted=18`, `count_after=18` (Zero duplicate chunks created).
+
+### Break It 1: Exact SKU Lookup (`MS-VLV-0200`)
+- **Ground Truth:** `warranty.md#2` (Annex B) specifies a **36-month** stem-packing & PTFE seat period for `MS-VLV-0200`, while `catalog.csv` (unit price `₹1,875`, stock `420`) is not indexed at all.
+- **Query A (`"MS-VLV-0200"`):** Retrieved `warranty.md#1` (sim=0.286), `warranty.md#2` (sim=0.277), `export_compliance.md#1` (sim=0.250), `damaged_claims.md#1` (sim=0.222)
+````text
+**MS-VLV-0200 (what the documents say):**
+
+- Two-inch forged CW617N brass ball isolation assemblies bearing the factory stamp `MS-VLV-0200` are certified for an extended **36-month** stem-packing and Virgin PTFE seat retention period, up to 600 WOG. This applies when quarterly handle-torque inspection logs are archived on site by the facility engineer [warranty.md#2].
+- Standard mechanical valves (`MS-VLV-`) carry a **24-month** body and pressure-seal warranty [warranty.md#1].
+- Warranty protection is void where lab teardowns establish line over-pressurization beyond rated WOG or bar limits, or abrasive slurry erosion in clean-liquid valves [warranty.md#2].
+- To
+````
+- **Query B (`"What specific policy exception or coverage applies to SKU MS-VLV-0200?"`):** Retrieved `warranty.md#2` (sim=0.397), `bulk_pricing.md#1` (sim=0.374), `warranty.md#1` (sim=0.370), `hazardous_goods.md#1` (sim=0.350)
+````text
+SKU MS-VLV-0200 falls under the Municipal & Steam-Line Extended Seal Schedule (Annex B) [warranty.md#2]:
+
+- Two-inch forged CW617N brass ball isolation assemblies bearing the factory stamp `MS-VLV-0200` are certified for an extended **36-month** stem-packing and Virgin PTFE seat retention period, up to 600 WOG [warranty.md#2].
+- This extended period applies when quarterly handle-torque inspection logs are archived on site by the facility engineer [warranty.md#2].
+
+For comparison, standard mechanical valves (`MS-VLV-`) otherwise carry a 24-month body and pressure-seal warranty [warranty.md#1].
+
+The standard exclusions also apply. Warranty protection is void where lab teardowns establish dry-run pump cavitation, line over-pressurization beyond rated WOG or bar limits, abrasive slurry erosion in clean-liquid valves, improper 3-phase coil voltage wiring, unauthorized weld modifications, or chemical elastomer swelling caused by incompatible process media [warranty.md#1][warranty.md#2].
+````
+- **Finding:** Dense embeddings (`all-MiniLM-L6-v2`) map alphanumeric SKUs poorly—semantic similarity favors chunks repeating generic words like `SKU` and `policy` over an exact rare identifier like `MS-VLV-0200` (fixed via BM25 + RRF Hybrid Search in Challenge 5).
+
+### Break It 2: Sliced Markdown Table (`bulk_pricing.md`)
+- **500-Token Split Inspection:** `bulk_pricing.md` split into **2 chunks**; `bulk_pricing.md#2` contains column header `Quarterly Rebate Cap` = `False`.
+- **End of `bulk_pricing.md#1` (Table Header + Upper Rows, Cut Mid-Table):**
+````text
+
+| Tier Code | Quantity Tier (Units per SKU) | Discount Percentage | Approval Level | Payment Terms Allowed | Quarterly Rebate Cap (INR) |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| TIER-1 | 1 to 49 units | 0% (Catalog Unit Price) | Automatic System | Net 30 / Prepaid | ₹0 |
+| TIER-2 | 50 to 99 units | 5% | Automatic System | Net 30 | ₹5,000 |
+| TIER-3 | 100 to 249 units | 8% | Automatic System | Net 30 | ₹12,500 |
+| TIER
+````
+- **Start of `bulk_pricing.md#2` (Orphaned Pipe Rows Without Column Headers):**
+````text
+units | 5% | Automatic System | Net 30 | ₹5,000 |
+| TIER-3 | 100 to 249 units | 8% | Automatic System | Net 30 | ₹12,500 |
+| TIER-4 | 250 to 499 units | 12% | Automatic System | Net 30 / Net 45 | ₹25,000 |
+| TIER-5 | 500 to 999 units | 16% | Regional Sales Director | Net 45 | ₹45,000 |
+| TIER-6 | 1,000 to 2,499 units | 18.5% | VP Commercial Ops | Net 45 / Net 60 | ₹80,000 |
+| TIER-7 | 2,500+ units | 21% | Chief Commercial Officer | Net 60 | ₹1,50,000 |
+
+## 3. Billing Accuracy Guarantee & Audit Variance Rules
+````
+- **Query (`"What is the exact Quarterly Rebate Cap in INR for TIER-7 (2,500+ units)?"`):** Retrieved `refund_approvals.md#1` (sim=0.446), `bulk_pricing.md#1` (sim=0.443), `bulk_pricing.md#2` (sim=0.441), `credit_terms.md#1` (sim=0.356)
+````text
+The Quarterly Rebate Cap for TIER-7 (2,500+ units) is ₹1,50,000 [bulk_pricing.md#2].
+````
+- **Finding:** Fixed 500-token chunking cuts Markdown tables horizontally—separating column headers in `#1` from lower rows (`TIER-5` to `TIER-7`) in `#2`. If `#1` is not co-retrieved alongside `#2`, the unlabeled numbers in `#2` cannot be reliably mapped to column names (fixed via structure-aware table-preserving chunking in Challenge 5).
+
+### Break It 3: Contradictory Policy Documents (`returns_2024.md` vs. `returns_2026.md`)
+- **Query:** `"What is Meridian's return window and restocking fee for opened standard items?"`
+- **Top-4 Retrieved:** `returns_2026.md#1` (sim=0.519), `returns_2024.md#1` (sim=0.517), `returns_2024.md#2` (sim=0.477), `returns_2026.md#2` (sim=0.417)
+````text
+The two policy documents in the context give different rules for opened items, and the chunks don't say which one governs.
+
+- **returns_2026.md (POL-RET-2026, effective 2026-07-01):** [returns_2026.md#1]
+  - Opened standard items in unused, clean, resalable condition may be returned within 30 calendar days of delivery. [returns_2026.md#2]
+  - A 10% inspection and restocking fee applies. [returns_2026.md#2]
+  - Items showing media wetting, thread sealant, or wrench jaw marks, or submitted after 30 calendar days, are rejected. [returns_2026.md#2]
+
+- **returns_2024.md (POL-RET-2024, effective 2024-04-01):** [returns_2024.md#1]
+  - Opened industrial supplies in clean, unpressurized, inspectable condition may only be returned within 15 calendar days of delivery. [returns_2024.md#2]
+  - A mandatory 25% restocking fee is deducted from the credit memo. [returns_2024.md#2]
+  - Opened items submitted after 15 calendar days
+````
+- **Finding:** Fixed-size chunking stranded `Effective Date: 2024-04-01` in `returns_2024.md#1` and `Effective Date: 2026-07-01` in `returns_2026.md#1`. The model received `returns_2024.md#2` (15 days / 25% fee) and `returns_2026.md#2` (30 days / 10% fee) with zero date context to know which policy superseded the other (fixed via prepended context headers + metadata effective-date preference in Challenge 5).
+
+### Break It 4: Vague Chat Follow-Up (`"what about for bulk?"`)
+- **Turn 1 (`"What are the pallet strapping and dock booking rules when returning unopened items?"`):**
+  - Retrieved: `returns_2024.md#2` (sim=0.578), `returns_2026.md#2` (sim=0.507), `returns_2026.md#1` (sim=0.388), `returns_2024.md#1` (sim=0.387)
+- **Turn 2 Follow-Up (`"what about for bulk?"`):**
+  - Retrieved: `returns_2026.md#2` (sim=0.287), `hazardous_goods.md#2` (sim=0.277), `returns_2024.md#2` (sim=0.274), `bulk_pricing.md#1` (sim=0.267)
+````text
+The retrieved chunks give two different sets of bulk return rules, and nothing in them says which one governs. They do not mention pallet strapping.
+
+**returns_2026.md#2**
+- Bulk commercial returns of 100 or more units must be palletized by single SKU lot [returns_2026.md#2].
+- They must be scheduled with regional receiving 48 hours before arrival [returns_2026.md#2].
+- A flat ₹2,000 forklift handling fee applies, waived
+````
+- **Finding:** Embedding raw follow-up text (`"what about for bulk?"`) ignores Turn 1's topic (*returns & pallet restocking* in `returns_2026.md#2`) and pulls `bulk_pricing.md` discount tiers instead (fixed via History-Aware Query Rewriting in Challenge 5).
+
+### Break It 5: Honest Retrieval Quality as a Number
+- **Retrieval Metric Score:** **`N/A` (0.0 — unmeasured)**.
+- **Finding:** Naive RAG currently has zero golden test queries, zero Recall@k, zero MRR, and zero faithfulness metric. Any tweak to chunk size, overlap, or `top_k` would be pure guesswork—which is why Challenge 5 builds a 40-question golden benchmark *before* changing retrieval.
+
+---

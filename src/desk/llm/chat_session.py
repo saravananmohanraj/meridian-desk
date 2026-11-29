@@ -2,13 +2,17 @@ from __future__ import annotations
 import json
 import re
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from desk.config import CHAT_SYSTEM_PROMPT
 from desk.llm.client import DeskLLMClient, LLMResponse, estimate_token_count
+
+if TYPE_CHECKING:
+    from desk.rag.retriever import NaiveRAGRetriever, RetrievedChunk
+
 
 def _sanitize_session_name(raw_name: str) -> str:
     cleaned = raw_name.strip()
@@ -28,6 +32,7 @@ class TurnResult:
     cumulative_input_tokens: int
     cumulative_output_tokens: int
     cumulative_cost_usd: float
+    retrieved_chunks: list[Any] = field(default_factory=list)
 
     @property
     def turn_total_tokens(self) -> int:
@@ -41,10 +46,13 @@ class TurnResult:
         window_note = (
             f" | window_dropped={self.dropped_messages} msgs" if self.dropped_messages > 0 else ""
         )
+        rag_note = (
+            f" | rag_chunks={len(self.retrieved_chunks)}" if self.retrieved_chunks else ""
+        )
         line_turn = (
             f"--- Turn {self.turn_number}: in={self.response.input_tokens} tok | "
             f"out={self.response.output_tokens} tok | turn_total={self.turn_total_tokens} tok | "
-            f"latency={self.response.latency_ms / 1000:.2f}s{window_note} ---"
+            f"latency={self.response.latency_ms / 1000:.2f}s{rag_note}{window_note} ---"
         )
         line_total = (
             f"--- Running Total: in={self.cumulative_input_tokens} tok | "
@@ -54,6 +62,7 @@ class TurnResult:
         )
         return f"{line_turn}\n{line_total}"
 
+
 class ChatSession:
     def __init__(
         self,
@@ -61,11 +70,15 @@ class ChatSession:
         sessions_dir: Path,
         system_prompt: str = CHAT_SYSTEM_PROMPT,
         max_history_tokens: int = 4000,
+        retriever: NaiveRAGRetriever | None = None,
+        rag_top_k: int = 4,
     ) -> None:
         self.client = client
         self.sessions_dir = sessions_dir
         self.system_prompt = system_prompt
         self.max_history_tokens = max_history_tokens
+        self.retriever = retriever
+        self.rag_top_k = rag_top_k
         self.messages: list[dict[str, str]] = []
         self.turn_count = 0
         self.cumulative_input_tokens = 0
@@ -94,7 +107,6 @@ class ChatSession:
                 self.messages.pop(0)
                 dropped += 1
 
-        # Guarantee first remaining message has role 'user' for Bedrock compatibility
         while len(self.messages) > 1 and self.messages[0].get("role") != "user":
             self.messages.pop(0)
             dropped += 1
@@ -112,16 +124,34 @@ class ChatSession:
         self.messages.append({"role": "user", "content": user_input})
         dropped = self.trim_history()
 
+        outbound_messages = [dict(m) for m in self.messages]
+        active_system_prompt = self.system_prompt
+        retrieved_chunks: list[RetrievedChunk] = []
+
+        if self.retriever is not None:
+            from desk.rag.retriever import RAG_SYSTEM_PROMPT, format_rag_user_prompt
+
+            # Naive RAG embeds raw user_input directly without history query rewriting
+            retrieved_chunks = self.retriever.retrieve(query=user_input, top_k=self.rag_top_k)
+            outbound_messages[-1] = {
+                "role": "user",
+                "content": format_rag_user_prompt(question=user_input, chunks=retrieved_chunks),
+            }
+            active_system_prompt = RAG_SYSTEM_PROMPT
+
         try:
             response = self.client.stream_generate(
-                messages=self.messages,
-                system_prompt=self.system_prompt,
+                messages=outbound_messages,
+                system_prompt=active_system_prompt,
                 max_tokens=max_tokens,
                 temperature=temperature,
                 on_token=on_token,
             )
+            if self.retriever is not None:
+                from desk.rag.retriever import normalize_rag_reply
+
+                response.text = normalize_rag_reply(response.text)
         except Exception:
-            # Roll back uncommitted user message if network/provider call fails
             if self.messages and self.messages[-1].get("role") == "user":
                 self.messages.pop()
             raise
@@ -140,6 +170,7 @@ class ChatSession:
             cumulative_input_tokens=self.cumulative_input_tokens,
             cumulative_output_tokens=self.cumulative_output_tokens,
             cumulative_cost_usd=self.cumulative_cost_usd,
+            retrieved_chunks=retrieved_chunks,
         )
 
     def reset(self) -> None:
