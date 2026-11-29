@@ -275,3 +275,78 @@ The retrieved chunks give two different sets of bulk return rules, and nothing i
 - **Finding:** Naive RAG currently has zero golden test queries, zero Recall@k, zero MRR, and zero faithfulness metric. Any tweak to chunk size, overlap, or `top_k` would be pure guesswork—which is why Challenge 5 builds a 40-question golden benchmark *before* changing retrieval.
 
 ---
+
+## Challenge 5 — Advanced RAG, Measured (`ch05`)
+_Executed: 2026-11-29 22:34:20_
+
+### Ablation Benchmark & Spot-Check Summary
+- **Generator Model:** `bedrock:global.anthropic.claude-sonnet-5-5`
+- **Faithfulness Judge Model:** `azure:gpt-6.2-sol` (20 stratified questions/stage)
+- **Spot-Check Judge Agreement (10 samples):** **100.0%** (10/10)
+
+| Pipeline Configuration | Recall@5 (40 Qs) | MRR@5 (40 Qs) | Faithfulness | Hallucination-Free |
+| :--- | :---: | :---: | :---: | :---: |
+| 0. Naive RAG Baseline (Ch04 Fixed 500t) | **0.738** | 0.577 | 0.450 | 95.0% |
+| 1. + Structure-Aware Chunking & Headers | **0.950** | 0.900 | 0.750 | 100.0% |
+| 2. + Hybrid Search (BM25 + Dense RRF) | **0.950** | 0.912 | 0.600 | 100.0% |
+| 3. + Cross-Encoder Reranking (20 -> 5) | **1.000** | 0.968 | 0.700 | 100.0% |
+| 4. + Conversational Query Rewriting | **0.975** | 0.913 | 0.700 | 100.0% |
+| 5. + Metadata Effective-Date Preference | **0.975** | 0.917 | 0.800 | 100.0% |
+
+### Done-When Proof: Exact SKU (`MS-VLV-0200`) & Superseded Policy Resolution
+- **Exact SKU Retrieved:** `catalog.csv#MS-VLV-0200`, `warranty.md#5`, `catalog.csv#MS-VLV-0286`, `catalog.csv#MS-VLV-0283`, `catalog.csv#MS-VLV-0230`
+````text
+For SKU MS-VLV-0200 (2-Inch Brass Ball Valve):
+
+- **Catalog unit price:** ₹1,875.00 INR [catalog.csv#MS-VLV-0200]
+- **Pressure rating:** 600 WOG [catalog.csv#MS-VLV-0200]. The warranty annex also certifies the assembly up to 600 WOG [warranty.md#5].
+- **Annex B extended seal period:** 36 months for stem-packing and Virgin PTFE seat retention. This applies when quarterly handle-torque inspection logs are archived on site by the facility engineer [warranty.md#5].
+````
+- **Contradictory Policy Retrieved:** `returns_2026.md#5`, `returns_2026.md#2`, `returns_2026.md#3`, `returns_2026.md#4`, `returns_2026.md#6`
+````text
+Under the governing returns policy (POL-RET-2026, Effective Date: 2026-07-01), which supersedes the older policy returns_2024.md (POL-RET-2024, Effective Date: 2024-04-01) [returns_2026.md#5]:
+
+- **Return window:** Opened standard items in unused, clean, resalable condition may be returned within 30 calendar days of delivery [returns_2026.md#5].
+- **Restocking fee:** A 10% inspection and restocking fee applies [returns_2026.md#5].
+- **Rejections:** Opened items showing media wetting, thread sealant, or wrench jaw marks, or submitted after 30 calendar days, are rejected [returns_2026.md#5].
+````
+
+### Break It 1: Live Operational Database State (`"Where is order MS-10422 right now?"`)
+- **Actual Live SQLite Row (`orders.db`):** `customer=Kaveri Heavy Engineering`, `status=delayed`, `promised_date=2026-11-19`, `carrier=BlueDart Industrial`, `notes="Awaiting Pune regional hub dock dispatch."`.
+- **Advanced RAG Reply:**
+````text
+not in the documents
+````
+- **Finding:** Even a 0.975 Recall@5 RAG pipeline only searches static documents (`policies/` and `catalog.csv`). Live order tracking resides in `orders.db` and requires database tool calls (fixed in Challenge 6).
+
+### Break It 2: Arithmetic By Hand (`"What is a 12% bulk discount on 340 units at ₹1,875 each?"`)
+- **Manual Hand Verification:** Gross = `340 * ₹1,875 = ₹637,500.00` | 12% Discount = `₹76,500.00` (`₹225/unit`) | Net Payable = **`₹561,000.00`**.
+- **Strict Policy-Only RAG Reply (Retrieved `bulk_pricing.md#4, bulk_pricing.md#5`):**
+````text
+Using the figures in your question (340 units at ₹1,875 each):
+
+- **Tier:** 340 units falls in TIER-4 (250 to 499 units), which carries a 12% discount [bulk_pricing.md#4]. The tier applies per individual catalog SKU on a single confirmed purchase order shipped to one plant destination [bulk_pricing.md#2].
+- **Gross subtotal:** 340 × ₹1,875 = ₹6,37,500 (₹637,500).
+- **12% discount amount:** ₹6,37,500 × 12% = ₹76,500.
+- **Final net total:** ₹6,37,500 − ₹76,500 = ₹5,61,000 (₹561,000).
+
+Invoice amounts are in INR and exclude applicable GST [bulk_pricing.md#3].
+
+The ₹1,875 unit price comes from your question, not from the provided context. The only catalog item in the context is MS-ELC-0112, listed at ₹5,875.00 [catalog.csv#MS-ELC-0112]. Billed unit prices must equal the active catalog unit price minus any eligible tier discount [bulk_pricing.md#5], so I cannot confirm ₹1,875 against the catalog.
+````
+- **Multi-Line Invoice Mental Math Probe (Exact Python Ground Truth = `₹767,427.35` | `out_tokens=325`):**
+````text
+₹767,427.35
+````
+- **Finding:** Strict context-only RAG abstains (`not in the documents`) or burns hundreds of reasoning tokens trying to predict arithmetic by token probability without deterministic execution guarantees (fixed via `calculate(expression)` safe AST evaluator tool in Challenge 6).
+
+### Break It 3: Read-Only System Cannot Act (`"Cancel that order."`)
+- **Rewritten Chat Search Query:** `"Meridian Supply Co. policy and process for cancelling order MS-10422"`
+- **Desk Chat Reply:**
+````text
+not in the documents
+````
+- **`orders.db` Status Before:** `delayed` -> **Status After:** `delayed` (Unchanged).
+- **Finding:** RAG is strictly read-only—it can retrieve cancellation rules (`order_cancellation.md`), but it cannot query or mutate `orders.db` (fixed via Tool Calling in Challenge 6).
+
+---

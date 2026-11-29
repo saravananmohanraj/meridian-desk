@@ -1,17 +1,16 @@
 from __future__ import annotations
+
 import json
 import re
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
 from desk.config import CHAT_SYSTEM_PROMPT
 from desk.llm.client import DeskLLMClient, LLMResponse, estimate_token_count
-
-if TYPE_CHECKING:
-    from desk.rag.retriever import NaiveRAGRetriever, RetrievedChunk
+from desk.rag.retriever import AdvancedRAGRetriever, NaiveRAGRetriever, RetrievedChunk
 
 
 def _sanitize_session_name(raw_name: str) -> str:
@@ -23,6 +22,7 @@ def _sanitize_session_name(raw_name: str) -> str:
         raise ValueError("Session name must contain letters or numbers (e.g., shift_01).")
     return safe
 
+
 @dataclass
 class TurnResult:
     response: LLMResponse
@@ -32,7 +32,8 @@ class TurnResult:
     cumulative_input_tokens: int
     cumulative_output_tokens: int
     cumulative_cost_usd: float
-    retrieved_chunks: list[Any] = field(default_factory=list)
+    retrieved_chunks: list[RetrievedChunk] = field(default_factory=list)
+    rewritten_query: str = ""
 
     @property
     def turn_total_tokens(self) -> int:
@@ -70,8 +71,8 @@ class ChatSession:
         sessions_dir: Path,
         system_prompt: str = CHAT_SYSTEM_PROMPT,
         max_history_tokens: int = 4000,
-        retriever: NaiveRAGRetriever | None = None,
-        rag_top_k: int = 4,
+        retriever: AdvancedRAGRetriever | NaiveRAGRetriever | None = None,
+        rag_top_k: int = 5,
     ) -> None:
         self.client = client
         self.sessions_dir = sessions_dir
@@ -93,7 +94,6 @@ class ChatSession:
         return total
 
     def trim_history(self) -> int:
-        """Drop oldest user+assistant turn pairs when exceeding max_history_tokens."""
         dropped = 0
         while len(self.messages) > 1 and self.count_history_tokens() > self.max_history_tokens:
             if (
@@ -121,21 +121,34 @@ class ChatSession:
         max_tokens: int = 1024,
         temperature: float = 0.2,
     ) -> TurnResult:
+        prior_history = [dict(m) for m in self.messages]
         self.messages.append({"role": "user", "content": user_input})
         dropped = self.trim_history()
 
         outbound_messages = [dict(m) for m in self.messages]
         active_system_prompt = self.system_prompt
         retrieved_chunks: list[RetrievedChunk] = []
+        rewritten_query = user_input
 
         if self.retriever is not None:
             from desk.rag.retriever import RAG_SYSTEM_PROMPT, format_rag_user_prompt
 
-            # Naive RAG embeds raw user_input directly without history query rewriting
-            retrieved_chunks = self.retriever.retrieve(query=user_input, top_k=self.rag_top_k)
+            if isinstance(self.retriever, AdvancedRAGRetriever):
+                retrieved_chunks, rewritten_query = self.retriever.retrieve(
+                    query=user_input,
+                    top_k=self.rag_top_k,
+                    chat_history=prior_history if prior_history else None,
+                    llm_client=self.client,
+                )
+            else:
+                retrieved_chunks = self.retriever.retrieve(query=user_input, top_k=self.rag_top_k)
+
             outbound_messages[-1] = {
                 "role": "user",
-                "content": format_rag_user_prompt(question=user_input, chunks=retrieved_chunks),
+                "content": format_rag_user_prompt(
+                    question=rewritten_query,
+                    chunks=retrieved_chunks,
+                ),
             }
             active_system_prompt = RAG_SYSTEM_PROMPT
 
@@ -171,6 +184,7 @@ class ChatSession:
             cumulative_output_tokens=self.cumulative_output_tokens,
             cumulative_cost_usd=self.cumulative_cost_usd,
             retrieved_chunks=retrieved_chunks,
+            rewritten_query=rewritten_query,
         )
 
     def reset(self) -> None:

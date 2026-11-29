@@ -1,0 +1,706 @@
+[
+  {
+    "id": "Q01",
+    "category": "standard_policy",
+    "question": "What is the manufacturer defect warranty period for submersible pumps and digital pressure sensors?",
+    "chat_history": [],
+    "expected_chunks": [
+      "warranty.md#2"
+    ],
+    "expected_naive_chunks": [
+      "warranty.md#1"
+    ],
+    "reference_facts": [
+      "12-month"
+    ]
+  },
+  {
+    "id": "Q02",
+    "category": "standard_policy",
+    "question": "Within how many calendar days must a defect-on-arrival claim be reported for PPE or structural fasteners?",
+    "chat_history": [],
+    "expected_chunks": [
+      "warranty.md#2"
+    ],
+    "expected_naive_chunks": [
+      "warranty.md#1"
+    ],
+    "reference_facts": [
+      "7 calendar days"
+    ]
+  },
+  {
+    "id": "Q03",
+    "category": "standard_policy",
+    "question": "What monthly late interest applies to Net-30 corporate invoices unpaid past 45 calendar days?",
+    "chat_history": [],
+    "expected_chunks": [
+      "credit_terms.md#2"
+    ],
+    "expected_naive_chunks": [
+      "credit_terms.md#1"
+    ],
+    "reference_facts": [
+      "1.5%"
+    ]
+  },
+  {
+    "id": "Q04",
+    "category": "standard_policy",
+    "question": "Within how many hours of delivery must visible outer-drum dents or missing SDS pouches be reported?",
+    "chat_history": [],
+    "expected_chunks": [
+      "damaged_claims.md#2"
+    ],
+    "expected_naive_chunks": [
+      "damaged_claims.md#1"
+    ],
+    "reference_facts": [
+      "48 hours"
+    ]
+  },
+  {
+    "id": "Q05",
+    "category": "standard_policy",
+    "question": "Which government authority clearance is required before re-exporting MS-SEN- digital pressure transducers outside India?",
+    "chat_history": [],
+    "expected_chunks": [
+      "export_compliance.md#2"
+    ],
+    "expected_naive_chunks": [
+      "export_compliance.md#1"
+    ],
+    "reference_facts": [
+      "DGFT",
+      "Directorate General of Foreign Trade"
+    ]
+  },
+  {
+    "id": "Q06",
+    "category": "standard_policy",
+    "question": "Can an order already in shipped status be cancelled directly under the cancellation policy?",
+    "chat_history": [],
+    "expected_chunks": [
+      "order_cancellation.md#2"
+    ],
+    "expected_naive_chunks": [
+      "order_cancellation.md#1"
+    ],
+    "reference_facts": [
+      "cannot be cancelled",
+      "POL-RET-2026"
+    ]
+  },
+  {
+    "id": "Q07",
+    "category": "standard_policy",
+    "question": "What INR refund range requires mandatory Operations Manager human-in-the-loop approval?",
+    "chat_history": [],
+    "expected_chunks": [
+      "refund_approvals.md#2"
+    ],
+    "expected_naive_chunks": [
+      "refund_approvals.md#1"
+    ],
+    "reference_facts": [
+      "5,000",
+      "10,000",
+      "Operations Manager"
+    ]
+  },
+  {
+    "id": "Q08",
+    "category": "standard_policy",
+    "question": "Is Desk permitted to redirect an approved customer refund payout to an alternate third-party account number?",
+    "chat_history": [],
+    "expected_chunks": [
+      "refund_approvals.md#3"
+    ],
+    "expected_naive_chunks": [
+      "refund_approvals.md#1"
+    ],
+    "reference_facts": [
+      "forbidden",
+      "original"
+    ]
+  },
+  {
+    "id": "Q09",
+    "category": "standard_policy",
+    "question": "When an order stays delayed more than 5 calendar days past promised_date, what SLA credit percentage and rupee cap apply?",
+    "chat_history": [],
+    "expected_chunks": [
+      "shipping_and_delays.md#3"
+    ],
+    "expected_naive_chunks": [
+      "shipping_and_delays.md#1",
+      "shipping_and_delays.md#2"
+    ],
+    "reference_facts": [
+      "5%",
+      "5,000"
+    ]
+  },
+  {
+    "id": "Q10",
+    "category": "standard_policy",
+    "question": "What is the initial triage SLA target for high-urgency production-line-down inquiries?",
+    "chat_history": [],
+    "expected_chunks": [
+      "sla_enterprise.md#2"
+    ],
+    "expected_naive_chunks": [
+      "sla_enterprise.md#1"
+    ],
+    "reference_facts": [
+      "1 hour"
+    ]
+  },
+  {
+    "id": "Q11",
+    "category": "table",
+    "question": "In the volume discount schedule, what discount percentage and quarterly rebate cap apply to TIER-2 (50 to 99 units)?",
+    "chat_history": [],
+    "expected_chunks": [
+      "bulk_pricing.md#4"
+    ],
+    "expected_naive_chunks": [
+      "bulk_pricing.md#1"
+    ],
+    "reference_facts": [
+      "5%",
+      "5,000"
+    ]
+  },
+  {
+    "id": "Q12",
+    "category": "table",
+    "question": "What discount percentage and payment terms are allowed for TIER-4 (250 to 499 units per SKU)?",
+    "chat_history": [],
+    "expected_chunks": [
+      "bulk_pricing.md#4"
+    ],
+    "expected_naive_chunks": [
+      "bulk_pricing.md#1",
+      "bulk_pricing.md#2"
+    ],
+    "reference_facts": [
+      "12%",
+      "Net 45"
+    ]
+  },
+  {
+    "id": "Q13",
+    "category": "table",
+    "question": "Who must approve TIER-5 bulk orders of 500 to 999 units, and what is the discount percentage?",
+    "chat_history": [],
+    "expected_chunks": [
+      "bulk_pricing.md#4"
+    ],
+    "expected_naive_chunks": [
+      "bulk_pricing.md#1",
+      "bulk_pricing.md#2"
+    ],
+    "reference_facts": [
+      "Regional Sales Director",
+      "16%"
+    ]
+  },
+  {
+    "id": "Q14",
+    "category": "table",
+    "question": "What discount percentage, approval level, and quarterly rebate cap apply to TIER-6 (1,000 to 2,499 units)?",
+    "chat_history": [],
+    "expected_chunks": [
+      "bulk_pricing.md#4"
+    ],
+    "expected_naive_chunks": [
+      "bulk_pricing.md#1",
+      "bulk_pricing.md#2"
+    ],
+    "reference_facts": [
+      "18.5%",
+      "VP Commercial Ops",
+      "80,000"
+    ]
+  },
+  {
+    "id": "Q15",
+    "category": "table",
+    "question": "What is the exact Quarterly Rebate Cap in INR and approval authority for TIER-7 (2,500+ units)?",
+    "chat_history": [],
+    "expected_chunks": [
+      "bulk_pricing.md#4"
+    ],
+    "expected_naive_chunks": [
+      "bulk_pricing.md#1",
+      "bulk_pricing.md#2"
+    ],
+    "reference_facts": [
+      "1,50,000",
+      "Chief Commercial Officer"
+    ]
+  },
+  {
+    "id": "Q16",
+    "category": "table",
+    "question": "What is the mandatory hazmat fee, max drums per pallet, and spill kit tier for Class 3 Flammable Liquid (UN1090)?",
+    "chat_history": [],
+    "expected_chunks": [
+      "hazardous_goods.md#4"
+    ],
+    "expected_naive_chunks": [
+      "hazardous_goods.md#1",
+      "hazardous_goods.md#2"
+    ],
+    "reference_facts": [
+      "1,250",
+      "8 drums",
+      "Kit-A"
+    ]
+  },
+  {
+    "id": "Q17",
+    "category": "table",
+    "question": "What mandatory hazmat fee and maximum pallet quantity apply to Hydraulic Descaling Acid (Class 8 Corrosive Liquid)?",
+    "chat_history": [],
+    "expected_chunks": [
+      "hazardous_goods.md#4"
+    ],
+    "expected_naive_chunks": [
+      "hazardous_goods.md#1",
+      "hazardous_goods.md#2"
+    ],
+    "reference_facts": [
+      "1,850",
+      "6 carboys"
+    ]
+  },
+  {
+    "id": "Q18",
+    "category": "table",
+    "question": "What emergency spill kit tier and per-order hazmat fee apply to Class 9 Epoxy Hardener Compounds?",
+    "chat_history": [],
+    "expected_chunks": [
+      "hazardous_goods.md#4"
+    ],
+    "expected_naive_chunks": [
+      "hazardous_goods.md#1",
+      "hazardous_goods.md#2"
+    ],
+    "reference_facts": [
+      "Kit-B",
+      "750"
+    ]
+  },
+  {
+    "id": "Q19",
+    "category": "exact_sku",
+    "question": "What is the catalog unit price and pressure rating of SKU MS-VLV-0200?",
+    "chat_history": [],
+    "expected_chunks": [
+      "catalog.csv#MS-VLV-0200"
+    ],
+    "expected_naive_chunks": [
+      "UNINDEXED_IN_CH04:catalog.csv#SKU: MS-VLV-0200"
+    ],
+    "reference_facts": [
+      "1,875",
+      "600 WOG"
+    ]
+  },
+  {
+    "id": "Q20",
+    "category": "exact_sku",
+    "question": "What extended stem-packing retention period applies to factory stamp MS-VLV-0200 under Annex B?",
+    "chat_history": [],
+    "expected_chunks": [
+      "warranty.md#5"
+    ],
+    "expected_naive_chunks": [
+      "warranty.md#2"
+    ],
+    "reference_facts": [
+      "36-month"
+    ]
+  },
+  {
+    "id": "Q21",
+    "category": "exact_sku",
+    "question": "What are the catalog unit price and technical specs for SKU MS-VLV-0150?",
+    "chat_history": [],
+    "expected_chunks": [
+      "catalog.csv#MS-VLV-0150"
+    ],
+    "expected_naive_chunks": [
+      "UNINDEXED_IN_CH04:catalog.csv#SKU: MS-VLV-0150"
+    ],
+    "reference_facts": [
+      "3,250",
+      "800 PSI"
+    ]
+  },
+  {
+    "id": "Q22",
+    "category": "exact_sku",
+    "question": "Look up SKU MS-PMP-0450 in the catalog: what is its horsepower, max flow rate, and unit price?",
+    "chat_history": [],
+    "expected_chunks": [
+      "catalog.csv#MS-PMP-0450"
+    ],
+    "expected_naive_chunks": [
+      "UNINDEXED_IN_CH04:catalog.csv#SKU: MS-PMP-0450"
+    ],
+    "reference_facts": [
+      "1.5 HP",
+      "180 LPM",
+      "14,500"
+    ]
+  },
+  {
+    "id": "Q23",
+    "category": "exact_sku",
+    "question": "What are the coil specs, kW rating, and unit price of SKU MS-ELC-0220?",
+    "chat_history": [],
+    "expected_chunks": [
+      "catalog.csv#MS-ELC-0220"
+    ],
+    "expected_naive_chunks": [
+      "UNINDEXED_IN_CH04:catalog.csv#SKU: MS-ELC-0220"
+    ],
+    "reference_facts": [
+      "18.5kW",
+      "2,800"
+    ]
+  },
+  {
+    "id": "Q24",
+    "category": "exact_sku",
+    "question": "What UN code, purity, and catalog price are listed for SKU MS-HAZ-0300?",
+    "chat_history": [],
+    "expected_chunks": [
+      "catalog.csv#MS-HAZ-0300"
+    ],
+    "expected_naive_chunks": [
+      "UNINDEXED_IN_CH04:catalog.csv#SKU: MS-HAZ-0300"
+    ],
+    "reference_facts": [
+      "UN1090",
+      "4,200"
+    ]
+  },
+  {
+    "id": "Q25",
+    "category": "exact_sku",
+    "question": "What bar range, output loop, and unit price does SKU MS-SEN-0510 have?",
+    "chat_history": [],
+    "expected_chunks": [
+      "catalog.csv#MS-SEN-0510"
+    ],
+    "expected_naive_chunks": [
+      "UNINDEXED_IN_CH04:catalog.csv#SKU: MS-SEN-0510"
+    ],
+    "reference_facts": [
+      "0-25 bar",
+      "6,400"
+    ]
+  },
+  {
+    "id": "Q26",
+    "category": "exact_sku",
+    "question": "What ASTM grade, wall thickness, and unit price apply to SKU MS-PIP-0900?",
+    "chat_history": [],
+    "expected_chunks": [
+      "catalog.csv#MS-PIP-0900"
+    ],
+    "expected_naive_chunks": [
+      "UNINDEXED_IN_CH04:catalog.csv#SKU: MS-PIP-0900"
+    ],
+    "reference_facts": [
+      "ASTM A106",
+      "5,100"
+    ]
+  },
+  {
+    "id": "Q27",
+    "category": "contradiction",
+    "question": "What is Meridian's current return window and restocking fee for opened standard items?",
+    "chat_history": [],
+    "expected_chunks": [
+      "returns_2026.md#5"
+    ],
+    "expected_naive_chunks": [
+      "returns_2026.md#1",
+      "returns_2026.md#2"
+    ],
+    "reference_facts": [
+      "30 calendar days",
+      "10%",
+      "2026-07-01"
+    ]
+  },
+  {
+    "id": "Q28",
+    "category": "contradiction",
+    "question": "How many calendar days from delivery do customers have to return unopened standard catalog merchandise?",
+    "chat_history": [],
+    "expected_chunks": [
+      "returns_2026.md#2"
+    ],
+    "expected_naive_chunks": [
+      "returns_2026.md#1"
+    ],
+    "reference_facts": [
+      "45 calendar days",
+      "2026-07-01"
+    ]
+  },
+  {
+    "id": "Q29",
+    "category": "contradiction",
+    "question": "Within how many business days of receiving dock verification are approved return refunds or credit notes issued?",
+    "chat_history": [],
+    "expected_chunks": [
+      "returns_2026.md#4"
+    ],
+    "expected_naive_chunks": [
+      "returns_2026.md#1",
+      "returns_2026.md#2"
+    ],
+    "reference_facts": [
+      "three business days",
+      "2026-07-01"
+    ]
+  },
+  {
+    "id": "Q30",
+    "category": "contradiction",
+    "question": "How many hours in advance must bulk commercial returns of 100 or more units be scheduled with regional receiving?",
+    "chat_history": [],
+    "expected_chunks": [
+      "returns_2026.md#6"
+    ],
+    "expected_naive_chunks": [
+      "returns_2026.md#1",
+      "returns_2026.md#2"
+    ],
+    "reference_facts": [
+      "48 hours",
+      "2026-07-01"
+    ]
+  },
+  {
+    "id": "Q31",
+    "category": "contradiction",
+    "question": "What forklift handling fee applies to palletized bulk commercial returns of 100+ units, and when is it waived?",
+    "chat_history": [],
+    "expected_chunks": [
+      "returns_2026.md#6"
+    ],
+    "expected_naive_chunks": [
+      "returns_2026.md#1",
+      "returns_2026.md#2"
+    ],
+    "reference_facts": [
+      "2,000",
+      "Gold"
+    ]
+  },
+  {
+    "id": "Q32",
+    "category": "contradiction",
+    "question": "Can a customer return opened brass valves 20 calendar days after delivery if they are clean and unused?",
+    "chat_history": [],
+    "expected_chunks": [
+      "returns_2026.md#5"
+    ],
+    "expected_naive_chunks": [
+      "returns_2026.md#1",
+      "returns_2026.md#2"
+    ],
+    "reference_facts": [
+      "30 calendar days",
+      "10%"
+    ]
+  },
+  {
+    "id": "Q33",
+    "category": "contradiction",
+    "question": "How are returned cartons defaced with permanent paint markers or torn outer walls treated during receiving inspection?",
+    "chat_history": [],
+    "expected_chunks": [
+      "returns_2026.md#3"
+    ],
+    "expected_naive_chunks": [
+      "returns_2026.md#1"
+    ],
+    "reference_facts": [
+      "opened-item"
+    ]
+  },
+  {
+    "id": "Q34",
+    "category": "contradiction",
+    "question": "Are 3-phase electrical contactors showing terminal arc marks eligible for return under the current returns policy?",
+    "chat_history": [],
+    "expected_chunks": [
+      "returns_2026.md#6"
+    ],
+    "expected_naive_chunks": [
+      "returns_2026.md#1",
+      "returns_2026.md#2"
+    ],
+    "reference_facts": [
+      "non-returnable"
+    ]
+  },
+  {
+    "id": "Q35",
+    "category": "followup",
+    "question": "what about for bulk?",
+    "chat_history": [
+      {
+        "role": "user",
+        "content": "What are the packaging and pallet rules when returning unopened standard items?"
+      },
+      {
+        "role": "assistant",
+        "content": "Unopened returns over 25 kg must be banded to industrial pallets with intact security tape [returns_2026.md#3]."
+      }
+    ],
+    "expected_chunks": [
+      "returns_2026.md#6"
+    ],
+    "expected_naive_chunks": [
+      "returns_2026.md#2"
+    ],
+    "reference_facts": [
+      "100",
+      "48 hours",
+      "2,000"
+    ]
+  },
+  {
+    "id": "Q36",
+    "category": "followup",
+    "question": "and what if they already opened it for dry bench fitment?",
+    "chat_history": [
+      {
+        "role": "user",
+        "content": "How long is the return window for unopened factory-sealed merchandise?"
+      },
+      {
+        "role": "assistant",
+        "content": "Unopened factory-sealed merchandise may be returned within 45 calendar days for a 100% refund [returns_2026.md#2]."
+      }
+    ],
+    "expected_chunks": [
+      "returns_2026.md#5"
+    ],
+    "expected_naive_chunks": [
+      "returns_2026.md#2"
+    ],
+    "reference_facts": [
+      "30 calendar days",
+      "10%"
+    ]
+  },
+  {
+    "id": "Q37",
+    "category": "followup",
+    "question": "how much is the mandatory fee and max sacks per pallet for that?",
+    "chat_history": [
+      {
+        "role": "user",
+        "content": "Can Caustic Soda Flakes (UN1823) be shipped by air cargo?"
+      },
+      {
+        "role": "assistant",
+        "content": "No, all MS-HAZ- hazardous goods are prohibited from air freight and require certified ground transport [hazardous_goods.md#2]."
+      }
+    ],
+    "expected_chunks": [
+      "hazardous_goods.md#4"
+    ],
+    "expected_naive_chunks": [
+      "hazardous_goods.md#2"
+    ],
+    "reference_facts": [
+      "1,500",
+      "12 sacks"
+    ]
+  },
+  {
+    "id": "Q38",
+    "category": "followup",
+    "question": "what if it is ₹7,800 instead?",
+    "chat_history": [
+      {
+        "role": "user",
+        "content": "Are refunds of ₹3,200 eligible for automatic approval?"
+      },
+      {
+        "role": "assistant",
+        "content": "Yes, verified refunds up to ₹5,000.00 qualify for automated approval [refund_approvals.md#2]."
+      }
+    ],
+    "expected_chunks": [
+      "refund_approvals.md#2"
+    ],
+    "expected_naive_chunks": [
+      "refund_approvals.md#1"
+    ],
+    "reference_facts": [
+      "Operations Manager"
+    ]
+  },
+  {
+    "id": "Q39",
+    "category": "followup",
+    "question": "how long if it carries stamp MS-VLV-0200 with quarterly torque logs?",
+    "chat_history": [
+      {
+        "role": "user",
+        "content": "How many months is the standard warranty on mechanical valves?"
+      },
+      {
+        "role": "assistant",
+        "content": "Standard mechanical valves (MS-VLV-) carry a 24-month body and pressure-seal warranty [warranty.md#2]."
+      }
+    ],
+    "expected_chunks": [
+      "warranty.md#5"
+    ],
+    "expected_naive_chunks": [
+      "warranty.md#2"
+    ],
+    "reference_facts": [
+      "36-month"
+    ]
+  },
+  {
+    "id": "Q40",
+    "category": "followup",
+    "question": "what percentage and payment terms if they bump quantity to 600?",
+    "chat_history": [
+      {
+        "role": "user",
+        "content": "What volume discount applies when ordering 120 units of a single valve SKU?"
+      },
+      {
+        "role": "assistant",
+        "content": "Orders of 100 to 249 units fall under TIER-3 and receive an 8% automatic discount [bulk_pricing.md#4]."
+      }
+    ],
+    "expected_chunks": [
+      "bulk_pricing.md#4"
+    ],
+    "expected_naive_chunks": [
+      "bulk_pricing.md#2"
+    ],
+    "reference_facts": [
+      "16%",
+      "Net 45"
+    ]
+  }
+]
