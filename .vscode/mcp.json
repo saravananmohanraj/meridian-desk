@@ -1,0 +1,16 @@
+{
+  "servers": {
+    "meridian-ops-stdio": {
+      "type": "stdio",
+      "command": "uv",
+      "args": ["run", "desk", "mcp-serve", "--transport", "stdio"]
+    },
+    "meridian-ops-http-readonly": {
+      "type": "http",
+      "url": "http://127.0.0.1:8765/mcp",
+      "headers": {
+        "Authorization": "Bearer meridian-read-token-2026"
+      }
+    }
+  }
+}

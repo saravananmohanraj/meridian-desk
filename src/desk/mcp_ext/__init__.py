@@ -1,0 +1,1 @@
+"""Model Context Protocol (MCP) server and config-driven client router for Meridian Desk."""

@@ -1,0 +1,32 @@
+{
+  "mcpServers": {
+    "meridian-ops": {
+      "transport": "stdio",
+      "command": "python",
+      "args": ["-m", "desk.mcp_ext.server", "--transport", "stdio"],
+      "env": {
+        "DESK_DATA_DIR": "./data"
+      }
+    },
+    "fetch": {
+      "transport": "stdio",
+      "command": "python",
+      "args": ["-m", "mcp_server_fetch"]
+    },
+    "sap-erp": {
+      "transport": "stdio",
+      "command": "python",
+      "args": ["-m", "desk.mcp_ext.enterprise_mock_server", "--suite", "sap_erp", "--count", "16"]
+    },
+    "wms-iot": {
+      "transport": "stdio",
+      "command": "python",
+      "args": ["-m", "desk.mcp_ext.enterprise_mock_server", "--suite", "wms_iot", "--count", "15"]
+    },
+    "crm-hub": {
+      "transport": "stdio",
+      "command": "python",
+      "args": ["-m", "desk.mcp_ext.enterprise_mock_server", "--suite", "crm_hub", "--count", "15"]
+    }
+  }
+}

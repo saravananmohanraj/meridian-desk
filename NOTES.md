@@ -616,3 +616,92 @@ Stopped cleanly via duplicate_call detector after Step 1 verified MS-VLV-0200 st
   - **With Model Context Protocol ($N + M$ in Challenge 8):** `5 + 10` = **15 reusable endpoints** (each system exposes 1 MCP server; any MCP-compatible agent or IDE assistant plugs in with zero custom tool glue).
 
 ---
+
+## Challenge 8 — Model Context Protocol (`ch08`)
+_Executed: 2026-12-02 22:43:33_
+
+### Framework Analysis: Official `mcp` (`FastMCP`) + Starlette ASGI vs. Raw Ch07 Glue
+- **Protocol Standardization (`N + M` over `N x M`):** Replaced hardcoded in-process `ToolRegistry` bindings with `FastMCP` (`src/desk/mcp_ext/server.py`) and `MCPToolRouter` (`src/desk/mcp_ext/client.py`). Desk, MCP Inspector, and external IDE clients (`.vscode/mcp.json`) share a single server implementation.
+- **Transparent Loop Retention:** Kept `run_agent_loop` decoupled behind a generic `ToolBackend` protocol so token, cost, timeout, and duplicate-call guardrails remain explicit.
+
+### Done-When Proofs: Zero Hardcoded Tools, Multi-Server `stdio` & Stateless HTTP Scopes
+- **1. Zero Hardcoded Domain Tools AST Audit (`src\desk\agent\loop.py, src\desk\mcp_ext\client.py`):** `passed=True` (`violations=[]`).
+- **`meridian-ops` (`stdio`):** status=`ONLINE` | tools=`['get_order', 'list_orders', 'search_catalog', 'check_stock', 'calculate', 'search_policies', 'draft_email']` | resources=`12` | prompts=`['delay-apology']`
+- **`fetch` (`stdio`):** status=`ONLINE` | tools=`['fetch']` | resources=`0` | prompts=`['fetch']`
+- **2. MCP Resource & Prompt Verification (`meridian-ops`):**
+  - `meridian://policies/returns_2026.md` -> `# Meridian Supply Co. — Returns & Restocking Policy
+Effective Date: 2026-07-01
+Document ID: POL-RET-2026
+
+### Standard Governance, Scope & R...`
+  - `delay-apology(customer='Apex Industries')` -> `Execute Meridian Supply Co.'s Delayed Order Remediation workflow for customer 'Apex Industries' (orders delayed more than 5 calendar days past promised_date):
+1...`
+- **3. Live Multi-Step Agent Run Over MCP (`stdio`):**
+````text
+Agent Run Status: stopped_by=completed (Model finished naturally with final answer.) | steps=3
+  Step 1 [tool_calls] (tok=2223+53=2276 | $0.00746 | 2064ms):
+    -> get_order({"order_id": "MS-10422"}) | status=OK | result=637B | 14.1ms
+  Step 2 [tool_calls] (tok=2603+111=2714 | $0.00947 | 2415ms):
+    -> check_stock({"sku": "MS-VLV-0200"}) | status=OK | result=149B | 11.3ms
+    -> check_stock({"sku": "MS-PPE-0110"}) | status=OK | result=168B | 4.4ms
+  Step 3 [final_answer] (tok=2943+414=3357 | $0.01504 | 3930ms) — Completed naturally
+
+**Order MS-10422 (Kaveri Heavy Engineering)** is delayed and hasn't shipped.
+
+- **Status:** Delayed. It was ordered on 2026-11-14 and promised for 2026-11-19. It's now 13 days past the promised date.
+- **Shipped date:** None yet.
+- **Carrier:** BlueDart Industrial.
+- **Location:** The order notes say "Awaiting Pune regional hub dock dispatch." It's still waiting to be dispatched from the Pune hub dock.
+- **Order total:** ₹44,300.
+
+**Stock (live check):**
+
+| SKU | Product | Qty ordered | Stock on hand | In stock? |
+|---|---|---|---|---|
+| MS-VLV-0200 | 2-Inch Brass Ball Valve | 20 | 420 | Yes |
+| MS-PPE-0110 | Heavy-Duty Nitrile Chemical Gloves (Box of 50) | 10 | 510 | Yes |
+
+Both SKUs are well stocked, so stock isn't causing the delay. The hold-up is the dispatch at the Pune hub.
+
+I can draft a customer update email or look up Meridian's policy on delayed orders if you'd like.
+````
+- **4. Stateless Streamable HTTP (`2026-07-28`, zero session handshake) & Bearer Scope Auth:**
+  - Unauthenticated `POST /mcp` (`tools/list`): **HTTP `401`** -> `{"jsonrpc": "2.0", "id": null, "error": {"code": -32001, "message": "Unauthorized: valid Bearer token required."}}`
+  - Forged Bearer token `POST /mcp`: **HTTP `401`** -> `{"jsonrpc": "2.0", "id": null, "error": {"code": -32001, "message": "Unauthorized: valid Bearer token required."}}`
+  - `read` token -> `check_stock('MS-VLV-0200')` (no prior `initialize`): **HTTP `200`** (`OK`)
+  - `read` token -> `draft_email(...)` (write tool): **HTTP `403`** -> `{"jsonrpc": "2.0", "id": 4, "error": {"code": -32003, "message": "Forbidden: tool 'draft_email' requires 'write' scope; authenticated token only grants ['read']."}}`
+  - `write` token -> `draft_email(...)` (write tool): **HTTP `200`** (`OK`)
+
+### Break It 1: 5 Live MCP Servers (54 Tools) Pre-Input Token Burn
+- **Connected Servers (`mcp_servers_5_enterprise.json`):** `['meridian-ops', 'fetch', 'sap-erp', 'wms-iot', 'crm-hub']`
+- **User Prompt (`11` tokens):** `"Check live stock for MS-VLV-0200."`
+- **Billed Input Tokens (0 Tools):** `31` tok
+- **Billed Input Tokens (2 Servers / `8` Tools):** `1796` tok
+- **Billed Input Tokens (5 Servers / `54` Tools):** **`14554` tok** (**`+14523` tokens burned before reading 1 word of user input**; **`~291,080` schema tokens** across a 20-step run).
+- **Finding:** Attaching 50+ MCP tools unconditionally injects thousands of schema tokens into every LLM turn, inflating latency and cost (fixed via dynamic tool filtering & context budgeting in Challenge 9).
+
+### Break It 2: 30-Step Raw JSON Context Rot
+- **Setup:** Planted 4 strict Step-1 report rules, then appended **30 raw JSON tool outputs** (`85,809` bytes uncompacted).
+- **Token Growth Curve:** Step 1: `670` tok -> Step 10: `21,437` tok -> Step 20: `25,624` tok -> Step 30: `32,314` tok (**Step 31 billed `44,825` input tokens**, `$0.1525` on a single synthesis call).
+- **Step-1 Constraint Adherence Checks:** `{"line_1_header": false, "strict_lakhs_no_raw_inr": false, "qa_excluded": true, "exact_footer": false}`
+````text
+
+````
+- **Finding:** Raw multi-kilobyte JSON tool outputs cause quadratic token bloat and bury Step-1 instructions under tens of thousands of middle-context tokens (fixed via tool-output compaction, rolling summaries & scratchpad in Challenge 9).
+
+### Break It 3: Cross-Restart Customer Amnesia (`"What did the customer say yesterday?"`)
+- **Process 1 (Yesterday):** Logged Kaveri Heavy Engineering Gate 3 / `KHE-9921` / `14:00 IST` rule.
+- **Process 2 (Fresh Restart Query — `"What delivery gate, pass code, and cutoff time did Kaveri Heavy Engineering tell us yesterday?"`):**
+````text
+I don't know. Nothing from yesterday's conversation with Kaveri Heavy Engineering is in this chat, and I can't see Meridian's order records, delivery notes, or customer account files. I won't guess at a gate, pass code, or cutoff time, since a wrong detail could cause a refused delivery or a missed window.
+
+To find it, you could:
+- **Check the order or account notes** in your order management or CRM system for the Kaveri account.
+- **Check the original source**, such as the email thread, call log, or the dispatcher's or account manager's notes from yesterday.
+- **Ask Kaveri directly** to re-confirm the gate, pass code, and cutoff time in writing, especially for the pass code.
+
+If you paste the notes or message here, I can help turn them into a clean delivery instruction sheet for dispatch or the carrier.
+````
+- **Finding:** MCP standardizes *tool access*, not cross-session *long-term memory*—restarting Desk wipes in-RAM conversation state unless durable customer facts are persisted externally (fixed in Challenge 9).
+
+---

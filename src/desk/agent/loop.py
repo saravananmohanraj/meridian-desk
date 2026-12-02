@@ -6,20 +6,56 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Protocol
 
 from desk.llm.client import DeskLLMClient, LLMResponse
-from desk.tools.runner import ToolCallRecord, ToolRegistry
+
+
+class ExecutedToolLike(Protocol):
+    call_id: str
+    name: str
+    arguments: Any
+    ok: bool
+    error_code: str | None
+    latency_ms: float
+    result_json: str
+
+    @property
+    def result_bytes(self) -> int: ...
+
+
+class ToolBackend(Protocol):
+    data_dir: Path
+
+    @property
+    def definitions(self) -> list[dict[str, Any]]: ...
+
+    def execute_batch(self, tool_calls: list[dict[str, Any]]) -> list[Any]: ...
+
+
+@dataclass
+class BlockedCallRecord:
+    call_id: str
+    name: str
+    arguments: Any
+    ok: bool
+    error_code: str | None
+    latency_ms: float
+    result_json: str
+
+    @property
+    def result_bytes(self) -> int:
+        return len(self.result_json.encode("utf-8"))
+
 
 AGENT_SYSTEM_PROMPT = """You are Desk, the autonomous customer-operations agent for Meridian Supply Co.
 
-OPERATIONAL & AGENTIC RAG RULES:
-1. Multi-Step Planning: Break multi-step tasks down dynamically. Inspect results from each step before choosing the next tool call. Batch independent calls (such as multiple `get_order` or `check_stock` lookups) in parallel inside a single step to minimize latency.
-2. Agentic RAG (`search_policies` & `search_catalog`): Policy and catalog context are NOT pre-loaded. Decide when to call `search_policies(query)` or `search_catalog(query, filters)`, craft targeted queries, and run a second refined query if initial chunks miss a needed rule. Always cite `[filename.md#chunk]` IDs when quoting policies.
-3. Live Order & Stock Verification: Never rely on warehouse `notes` strings as proof of live stock—always call `get_order(order_id)` to retrieve line-item SKUs and `check_stock(sku)` on every SKU.
-4. Deterministic Math: Always call `calculate(expression)` for discounts, 5% SLA delay credits (capped at ₹5,000 per order), and invoice totals.
-5. Local Outbox Drafts: When asked to draft customer emails or apologies, call `draft_email(to, subject, body)` after verifying all facts so drafts are saved to `outbox/` (nothing is sent externally).
-6. No Redundant Calls: Never call the exact same tool twice with identical arguments; reuse results already in your conversation history."""
+PROTOCOL-DRIVEN OPERATIONAL RULES:
+1. Dynamic Tool Discovery: Inspect the tool schemas dynamically attached in this session via MCP servers. Never assume tools exist if they are not listed in your active tool definitions.
+2. Multi-Step Planning & Parallelism: Break dependent tasks into steps, inspecting each step's results before planning the next. Batch independent tool calls together in the same step to minimize round-trips.
+3. Grounded Verification: Never treat free-text warehouse notes as live inventory or guess arithmetic—use the appropriate stock, database, policy-search, and arithmetic tools exposed by your connected servers. Cite `[filename.md#chunk]` IDs whenever quoting retrieved policy clauses, and note superseded policy dates when present.
+4. Local Outbox & External Fetch: When drafting outbound communications, use the available local draft tool after verifying all facts. Use attached web/filesystem MCP tools when external URLs or files are requested.
+5. Zero Redundant Calls: Never invoke the exact same tool twice with identical arguments; reuse results already in your conversation history."""
 
 
 def canonical_call_signature(name: str, arguments: Any) -> str:
@@ -44,7 +80,7 @@ class AgentBudget:
 class AgentStepTrace:
     step: int
     kind: str  # "tool_calls" | "final_answer" | "budget_stop_summary"
-    tool_records: list[ToolCallRecord] = field(default_factory=list)
+    tool_records: list[Any] = field(default_factory=list)
     input_tokens: int = 0
     output_tokens: int = 0
     cost_usd: float = 0.0
@@ -60,7 +96,7 @@ class AgentStepTrace:
 @dataclass
 class AgentRunResult:
     response: LLMResponse
-    stopped_by: str  # "completed" | "max_steps" | "token_budget" | "cost_budget" | "wall_timeout" | "duplicate_call"
+    stopped_by: str
     stop_detail: str
     steps: list[AgentStepTrace] = field(default_factory=list)
     outbox_files: list[str] = field(default_factory=list)
@@ -105,7 +141,7 @@ def _check_post_step_budget(
 
 def run_agent_loop(
     client: DeskLLMClient,
-    registry: ToolRegistry,
+    registry: ToolBackend,
     question: str,
     prior_history: list[dict[str, Any]] | None = None,
     budget: AgentBudget | None = None,
@@ -115,8 +151,9 @@ def run_agent_loop(
     on_step: Callable[[AgentStepTrace], None] | None = None,
     trace_log_path: Path | None = None,
 ) -> AgentRunResult:
-    """Challenge 7 ReAct Agent Loop written from scratch on raw provider SDKs."""
+    """Domain-agnostic ReAct loop executing dynamically discovered MCP tools."""
     active_budget = budget or AgentBudget()
+    tool_defs = registry.definitions
     messages: list[dict[str, Any]] = [*(prior_history or []), {"role": "user", "content": question}]
 
     steps: list[AgentStepTrace] = []
@@ -145,7 +182,7 @@ def run_agent_loop(
 
         resp = client.generate_with_tools(
             messages=messages,
-            tools=registry.definitions,
+            tools=tool_defs,
             system_prompt=system_prompt,
             max_tokens=active_budget.max_tokens_per_call,
             temperature=temperature,
@@ -155,7 +192,6 @@ def run_agent_loop(
         total_out += resp.output_tokens
         total_cost += resp.cost_usd
 
-        # Natural exit: model emitted final prose answer with zero tool calls
         if not resp.tool_calls:
             final_text = resp.text
             fin_trace = AgentStepTrace(
@@ -173,7 +209,6 @@ def run_agent_loop(
                 on_step(fin_trace)
             break
 
-        # Guardrail: Detect repeated identical (tool, canonical_arguments) calls
         duplicate_sigs: list[str] = []
         for tc in resp.tool_calls:
             sig = canonical_call_signature(str(tc.get("name", "")), tc.get("arguments", {}))
@@ -185,7 +220,7 @@ def run_agent_loop(
             stop_detail = f"Repeated identical tool call blocked: {duplicate_sigs[0]}"
             messages.append({"role": "assistant", "content": resp.text, "tool_calls": resp.tool_calls})
             blocked_records = [
-                ToolCallRecord(
+                BlockedCallRecord(
                     call_id=str(tc.get("id", f"dup_{i}")),
                     name=str(tc.get("name", "")),
                     arguments=tc.get("arguments", {}),
@@ -193,11 +228,7 @@ def run_agent_loop(
                     error_code="DUPLICATE_CALL_BLOCKED",
                     latency_ms=0.0,
                     result_json=json.dumps(
-                        {
-                            "ok": False,
-                            "error_code": "DUPLICATE_CALL_BLOCKED",
-                            "message": stop_detail,
-                        }
+                        {"ok": False, "error_code": "DUPLICATE_CALL_BLOCKED", "message": stop_detail}
                     ),
                 )
                 for i, tc in enumerate(resp.tool_calls, start=1)
@@ -232,17 +263,19 @@ def run_agent_loop(
                 on_step(dup_trace)
             break
 
-        # Record seen signatures and execute all requested tools for this step
         for tc in resp.tool_calls:
             sig = canonical_call_signature(str(tc.get("name", "")), tc.get("arguments", {}))
             seen_calls[sig] = seen_calls.get(sig, 0) + 1
 
         records = registry.execute_batch(resp.tool_calls)
         for rec in records:
-            if rec.name == "draft_email" and rec.ok:
-                parsed_res = json.loads(rec.result_json)
-                if parsed_res.get("file_path"):
-                    outbox_files.append(str(parsed_res["file_path"]))
+            if rec.ok and '"file_path"' in rec.result_json:
+                try:
+                    parsed_res = json.loads(rec.result_json)
+                    if isinstance(parsed_res, dict) and parsed_res.get("file_path"):
+                        outbox_files.append(str(parsed_res["file_path"]))
+                except Exception:
+                    pass
 
         messages.append({"role": "assistant", "content": resp.text, "tool_calls": resp.tool_calls})
         messages.append(
@@ -276,7 +309,6 @@ def run_agent_loop(
         if on_step:
             on_step(step_trace)
 
-        # Guardrail: Check max_steps, token_budget, cost_budget, and wall_timeout after step
         stop_code, reason = _check_post_step_budget(
             step_num=step_num,
             total_tokens=total_in + total_out,
@@ -289,7 +321,6 @@ def run_agent_loop(
             stop_detail = reason
             break
 
-    # If halted by any budget/loop guardrail, ask model to report what it managed so far
     if stopped_by != "completed":
         halt_note = (
             f"[AGENT STOP CONDITION TRIGGERED: {stopped_by} — {stop_detail}]. "
@@ -304,7 +335,7 @@ def run_agent_loop(
 
         sum_resp = client.generate_with_tools(
             messages=messages,
-            tools=registry.definitions,
+            tools=tool_defs,
             system_prompt=system_prompt,
             max_tokens=1536,
             temperature=temperature,

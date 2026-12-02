@@ -19,6 +19,8 @@ dependencies = [
     "chromadb>=0.6.0",
     "rank-bm25>=0.2.2",
     "sentence-transformers>=3.3.0",
+    "mcp>=1.9,<2",
+    "mcp-server-fetch>=2026.10.10",
 ]
 
 [project.scripts]
