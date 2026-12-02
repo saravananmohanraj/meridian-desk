@@ -4,8 +4,9 @@ import ast
 import csv
 import operator
 import os
+import re
 import sqlite3
-from datetime import date
+from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -429,4 +430,60 @@ def search_policies(
             }
             for c in policy_chunks
         ],
+    }
+
+
+def draft_email(
+    data_dir: Path,
+    to: str,
+    subject: str,
+    body: str,
+) -> dict[str, Any]:
+    """Save an outbound email draft to data_dir/outbox/ as a local file and send nothing externally."""
+    clean_to = to.strip()
+    clean_subject = subject.strip()
+    clean_body = body.strip()
+
+    if not clean_to:
+        raise ToolExecutionError("INVALID_RECIPIENT", "Recipient 'to' field cannot be empty.")
+    if not clean_subject:
+        raise ToolExecutionError("INVALID_SUBJECT", "Email 'subject' field cannot be empty.")
+    if not clean_body:
+        raise ToolExecutionError("INVALID_BODY", "Email 'body' field cannot be empty.")
+
+    outbox_dir = data_dir / "outbox"
+    outbox_dir.mkdir(parents=True, exist_ok=True)
+
+    now_utc = datetime.now(timezone.utc)
+    ts_slug = now_utc.strftime("%Y%m%d_%H%M%S_%f")[:19]
+    subj_slug = re.sub(r"[^a-zA-Z0-9_-]+", "_", clean_subject).strip("_")[:40] or "draft"
+
+    file_name = f"{ts_slug}_{subj_slug}.md"
+    file_path = outbox_dir / file_name
+    counter = 1
+    while file_path.exists():
+        file_name = f"{ts_slug}_{subj_slug}_{counter}.md"
+        file_path = outbox_dir / file_name
+        counter += 1
+
+    rendered = (
+        f"To: {clean_to}\n"
+        f"Subject: {clean_subject}\n"
+        f"Created-UTC: {now_utc.isoformat()}\n"
+        f"Delivery-Status: DRAFT_SAVED_LOCAL_ONLY (NOT SENT)\n"
+        f"{'-' * 60}\n\n"
+        f"{clean_body}\n"
+    )
+    encoded = rendered.encode("utf-8")
+    file_path.write_bytes(encoded)
+
+    return {
+        "ok": True,
+        "status": "draft_saved_to_outbox",
+        "sent": False,
+        "to": clean_to,
+        "subject": clean_subject,
+        "file_name": file_name,
+        "file_path": str(file_path),
+        "bytes_written": len(encoded),
     }

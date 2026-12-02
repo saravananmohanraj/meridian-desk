@@ -8,6 +8,7 @@ import typer
 from rich.console import Console
 from rich.table import Table
 
+from desk.agent.loop import AgentBudget, AgentRunResult, run_agent_loop
 from desk.config import DeskConfig
 from desk.llm.chat_session import ChatSession
 from desk.llm.client import DeskLLMClient, LLMError
@@ -81,13 +82,8 @@ def _print_tool_trace(
         return
 
     if not detailed:
-        summary = ", ".join(
-            f"{r.name}({'OK' if r.ok else r.error_code})" for r in executed
-        )
+        summary = ", ".join(f"{r.name}({'OK' if r.ok else r.error_code})" for r in executed)
         typer.secho(f"[Tools Round 1]: {summary}", fg=typer.colors.YELLOW)
-        if blocked:
-            b_names = ", ".join(str(b.get("name")) for b in blocked)
-            typer.secho(f"[Blocked Round 2]: {b_names} (single-round limit)", fg=typer.colors.RED)
         return
 
     console = Console()
@@ -110,17 +106,59 @@ def _print_tool_trace(
             f"{rec.latency_ms:.1f}ms",
             preview,
         )
-
-    for b_tc in blocked:
-        table.add_row(
-            "-",
-            str(b_tc.get("name")),
-            json.dumps(b_tc.get("arguments", {}), ensure_ascii=False),
-            "BLOCKED (Round 2)",
-            "-",
-            "Not executed: Challenge 6 allows 1 round of tools only.",
-        )
     console.print(table)
+
+
+def _print_agent_trace(result: AgentRunResult) -> None:
+    console = Console()
+    title = (
+        f"Challenge 7 — Agent Loop Step Trace "
+        f"(status={result.stopped_by} | steps={len(result.steps)})"
+    )
+    table = Table(title=title)
+    table.add_column("Step", justify="right")
+    table.add_column("Tool / Phase", style="bold yellow")
+    table.add_column("Arguments")
+    table.add_column("Result Size", justify="right", style="green")
+    table.add_column("Tokens (in+out)", justify="right", style="cyan")
+    table.add_column("Elapsed", justify="right")
+
+    for st in result.steps:
+        tok_label = f"{st.input_tokens}+{st.output_tokens}={st.total_tokens}"
+        if st.tool_records:
+            for idx, rec in enumerate(st.tool_records):
+                step_col = str(st.step) if idx == 0 else ""
+                tok_col = tok_label if idx == 0 else ""
+                el_col = f"{st.elapsed_s:.2f}s" if idx == 0 else ""
+                arg_str = json.dumps(rec.arguments, ensure_ascii=False)
+                if len(arg_str) > 78:
+                    arg_str = arg_str[:75] + "..."
+                status_tag = "" if rec.ok else f" [{rec.error_code}]"
+                table.add_row(
+                    step_col,
+                    f"{rec.name}{status_tag}",
+                    arg_str,
+                    f"{rec.result_bytes:,} B",
+                    tok_col,
+                    el_col,
+                )
+        else:
+            note_str = st.note or st.kind
+            table.add_row(
+                str(st.step),
+                f"[{st.kind.upper()}]",
+                note_str,
+                "-",
+                tok_label,
+                f"{st.elapsed_s:.2f}s",
+            )
+
+    console.print(table)
+    if result.outbox_files:
+        typer.secho(
+            f"[Outbox Drafts Saved ({len(result.outbox_files)})]: {', '.join(result.outbox_files)}",
+            fg=typer.colors.GREEN,
+        )
 
 
 @app.command("ingest")
@@ -179,7 +217,7 @@ def ingest_command(
 
 @app.command("ask")
 def ask_command(
-    question: Annotated[str, typer.Argument(help="Question or command to send to Desk.")],
+    question: Annotated[str, typer.Argument(help="Task or question to send to Desk.")],
     provider: Annotated[
         str | None,
         typer.Option("--provider", "-p", help="Override LLM provider ('bedrock' or 'azure')."),
@@ -190,15 +228,35 @@ def ask_command(
     ] = None,
     timeout: Annotated[
         float | None,
-        typer.Option("--timeout", help="Per-attempt network timeout in seconds."),
+        typer.Option("--timeout", help="Per-attempt HTTP timeout in seconds."),
     ] = None,
+    max_steps: Annotated[
+        int,
+        typer.Option("--max-steps", help="Max ReAct tool loop iterations before budget stop."),
+    ] = 12,
+    max_budget_tokens: Annotated[
+        int,
+        typer.Option("--max-budget-tokens", help="Max cumulative tokens allowed across the agent loop."),
+    ] = 80_000,
+    max_cost: Annotated[
+        float,
+        typer.Option("--max-cost", help="Max cumulative USD budget allowed for the agent run."),
+    ] = 0.60,
+    wall_timeout: Annotated[
+        float,
+        typer.Option("--wall-timeout", help="Total wall-clock timeout in seconds for the agent loop."),
+    ] = 180.0,
+    single_round: Annotated[
+        bool,
+        typer.Option("--single-round", help="Use Challenge 6 single-round tool runner instead of Ch07 loop."),
+    ] = False,
     top_k: Annotated[
         int,
         typer.Option("--top-k", "-k", help="Number of chunks to keep in --rag-only mode."),
     ] = 5,
     rag_only: Annotated[
         bool,
-        typer.Option("--rag-only", help="Run static RAG without Challenge 6 tools."),
+        typer.Option("--rag-only", help="Run static RAG without tools."),
     ] = False,
     rag_mode: Annotated[
         str,
@@ -206,8 +264,8 @@ def ask_command(
     ] = "advanced",
     debug: Annotated[
         bool,
-        typer.Option("--debug", help="Print detailed tool execution or retrieved chunk tables."),
-    ] = False,
+        typer.Option("--debug/--no-debug", help="Print readable step trace / retrieved chunks."),
+    ] = True,
     no_rag: Annotated[
         bool,
         typer.Option("--no-rag", help="Bypass both tools and RAG and call raw LLM directly."),
@@ -220,7 +278,7 @@ def ask_command(
         ),
     ] = None,
 ) -> None:
-    """Answer an operations query using single-round Tool Calling (orders, catalog, stock, calc, policies)."""
+    """Execute a multi-step operations task using Desk's raw-SDK ReAct agent loop."""
     if simulate_failure and simulate_failure not in {"429", "timeout"}:
         typer.secho(
             "Error: --simulate-failure must be either '429' or 'timeout'.",
@@ -233,6 +291,7 @@ def ask_command(
     chunks: list[RetrievedChunk] = []
     executed_tools: list[ToolCallRecord] = []
     blocked_tools: list[dict[str, Any]] = []
+    agent_result: AgentRunResult | None = None
 
     try:
         cfg = DeskConfig.from_env(
@@ -263,7 +322,7 @@ def ask_command(
                     top_k=top_k,
                     simulate_failure=simulate_failure,
                 )
-        else:
+        elif single_round:
             registry = ToolRegistry(data_dir=cfg.data_dir)
             outcome = run_single_tool_turn(
                 client=client,
@@ -274,10 +333,28 @@ def ask_command(
             response = outcome.response
             executed_tools = outcome.executed_calls
             blocked_tools = outcome.blocked_followup_calls
+        else:
+            registry = ToolRegistry(data_dir=cfg.data_dir)
+            budget = AgentBudget(
+                max_steps=max_steps,
+                max_tokens=max_budget_tokens,
+                max_cost_usd=max_cost,
+                wall_timeout_seconds=wall_timeout,
+            )
+            agent_result = run_agent_loop(
+                client=client,
+                registry=registry,
+                question=question,
+                budget=budget,
+                simulate_failure=simulate_failure,
+            )
+            response = agent_result.response
     except (ValueError, LLMError) as err:
         typer.secho(f"Error: {err}", fg=typer.colors.RED, err=True)
         raise typer.Exit(code=1)
 
+    if agent_result is not None and debug:
+        _print_agent_trace(agent_result)
     if executed_tools or blocked_tools:
         _print_tool_trace(executed=executed_tools, blocked=blocked_tools, detailed=debug)
     if debug and chunks:
@@ -325,7 +402,7 @@ def chat_command(
     ] = None,
     rag_only: Annotated[
         bool,
-        typer.Option("--rag-only", help="Use static RAG without Challenge 6 tools in chat."),
+        typer.Option("--rag-only", help="Use static RAG without agent tools in chat."),
     ] = False,
     rag_mode: Annotated[
         str,
@@ -337,10 +414,10 @@ def chat_command(
     ] = False,
     debug: Annotated[
         bool,
-        typer.Option("--debug", help="Print detailed tool traces or retrieved chunks each turn."),
+        typer.Option("--debug", help="Print step traces or retrieved chunks each turn."),
     ] = False,
 ) -> None:
-    """Start an interactive conversation with Desk (with single-round Tool Calling enabled)."""
+    """Start an interactive conversation with Desk powered by the ReAct agent loop."""
     try:
         cfg = DeskConfig.from_env(
             provider_override=provider,
@@ -370,7 +447,7 @@ def chat_command(
                     mode_label = f"Advanced RAG ON ({cand_adv.count()} chunks)"
         else:
             tool_registry = ToolRegistry(data_dir=cfg.data_dir)
-            mode_label = f"Tools ON ({len(tool_registry.definitions)} tools, single-round)"
+            mode_label = f"ReAct Agent ON ({len(tool_registry.definitions)} tools, multi-step)"
 
     sessions_dir = cfg.data_dir / "sessions"
     session = ChatSession(
@@ -464,11 +541,14 @@ def chat_command(
                 on_token=lambda piece: print(piece, end="", flush=True),
             )
             print()
-            if turn_result.tool_records or turn_result.blocked_followup_calls:
-                _print_tool_trace(
-                    executed=turn_result.tool_records,
-                    blocked=turn_result.blocked_followup_calls,
-                    detailed=debug,
+            if debug and turn_result.agent_steps:
+                _print_agent_trace(
+                    AgentRunResult(
+                        response=turn_result.response,
+                        stopped_by=turn_result.stopped_by,
+                        stop_detail="",
+                        steps=turn_result.agent_steps,
+                    )
                 )
             if debug and turn_result.retrieved_chunks:
                 _print_debug_chunks(

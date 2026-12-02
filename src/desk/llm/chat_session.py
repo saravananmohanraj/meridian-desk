@@ -13,6 +13,7 @@ from desk.llm.client import DeskLLMClient, LLMResponse, estimate_token_count
 from desk.rag.retriever import AdvancedRAGRetriever, NaiveRAGRetriever, RetrievedChunk
 
 if TYPE_CHECKING:
+    from desk.agent.loop import AgentBudget, AgentStepTrace
     from desk.tools.runner import ToolCallRecord, ToolRegistry
 
 
@@ -39,6 +40,8 @@ class TurnResult:
     rewritten_query: str = ""
     tool_records: list[ToolCallRecord] = field(default_factory=list)
     blocked_followup_calls: list[dict[str, Any]] = field(default_factory=list)
+    agent_steps: list[AgentStepTrace] = field(default_factory=list)
+    stopped_by: str = "completed"
 
     @property
     def turn_total_tokens(self) -> int:
@@ -55,13 +58,15 @@ class TurnResult:
         rag_note = (
             f" | rag_chunks={len(self.retrieved_chunks)}" if self.retrieved_chunks else ""
         )
-        tool_note = (
-            f" | tools_called={len(self.tool_records)}" if self.tool_records else ""
+        step_note = (
+            f" | agent_steps={len(self.agent_steps)} ({self.stopped_by})"
+            if self.agent_steps
+            else (f" | tools_called={len(self.tool_records)}" if self.tool_records else "")
         )
         line_turn = (
             f"--- Turn {self.turn_number}: in={self.response.input_tokens} tok | "
             f"out={self.response.output_tokens} tok | turn_total={self.turn_total_tokens} tok | "
-            f"latency={self.response.latency_ms / 1000:.2f}s{tool_note}{rag_note}{window_note} ---"
+            f"latency={self.response.latency_ms / 1000:.2f}s{step_note}{rag_note}{window_note} ---"
         )
         line_total = (
             f"--- Running Total: in={self.cumulative_input_tokens} tok | "
@@ -82,6 +87,7 @@ class ChatSession:
         retriever: AdvancedRAGRetriever | NaiveRAGRetriever | None = None,
         rag_top_k: int = 5,
         tool_registry: ToolRegistry | None = None,
+        agent_budget: AgentBudget | None = None,
     ) -> None:
         self.client = client
         self.sessions_dir = sessions_dir
@@ -90,6 +96,7 @@ class ChatSession:
         self.retriever = retriever
         self.rag_top_k = rag_top_k
         self.tool_registry = tool_registry
+        self.agent_budget = agent_budget
         self.messages: list[dict[str, str]] = []
         self.turn_count = 0
         self.cumulative_input_tokens = 0
@@ -128,7 +135,7 @@ class ChatSession:
         self,
         user_input: str,
         on_token: Callable[[str], None] | None = None,
-        max_tokens: int = 1536,
+        max_tokens: int = 2048,
         temperature: float = 0.2,
     ) -> TurnResult:
         prior_history = [dict(m) for m in self.messages]
@@ -139,23 +146,25 @@ class ChatSession:
         retrieved_chunks: list[RetrievedChunk] = []
         rewritten_query = user_input
         tool_records: list[ToolCallRecord] = []
-        blocked_followups: list[dict[str, Any]] = []
+        agent_steps: list[AgentStepTrace] = []
+        stopped_by = "completed"
 
         try:
             if self.tool_registry is not None:
-                from desk.tools.runner import run_single_tool_turn
+                from desk.agent.loop import run_agent_loop
 
-                outcome = run_single_tool_turn(
+                run_res = run_agent_loop(
                     client=self.client,
                     registry=self.tool_registry,
                     question=user_input,
                     prior_history=trimmed_prior,
-                    max_tokens=max_tokens,
+                    budget=self.agent_budget,
                     temperature=0.0,
                 )
-                response = outcome.response
-                tool_records = outcome.executed_calls
-                blocked_followups = outcome.blocked_followup_calls
+                response = run_res.response
+                agent_steps = run_res.steps
+                stopped_by = run_res.stopped_by
+                tool_records = [r for s in run_res.steps for r in s.tool_records]
                 if on_token and response.text:
                     on_token(response.text)
             else:
@@ -217,7 +226,8 @@ class ChatSession:
             retrieved_chunks=retrieved_chunks,
             rewritten_query=rewritten_query,
             tool_records=tool_records,
-            blocked_followup_calls=blocked_followups,
+            agent_steps=agent_steps,
+            stopped_by=stopped_by,
         )
 
     def reset(self) -> None:

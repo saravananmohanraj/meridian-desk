@@ -201,13 +201,24 @@ class DeskLLMClient:
         messages: list[dict[str, Any]],
         tools: list[dict[str, Any]],
         system_prompt: str = DEFAULT_SYSTEM_PROMPT,
-        max_tokens: int = 1536,
+        max_tokens: int = 2048,
         temperature: float = 0.0,
         simulate_failure: str | None = None,
+        allow_tool_calls: bool = True,
     ) -> LLMResponse:
         """Invoke raw provider function-calling API and return text plus any requested tool_calls."""
         self._validate_credentials()
         last_error_msg = "Unknown tool-calling LLM error"
+        effective_sys = (
+            system_prompt
+            if allow_tool_calls
+            else (
+                f"{system_prompt}\n\n"
+                "CRITICAL RUNTIME OVERRIDE: Tool execution is now DISABLED. "
+                "Do NOT emit any tool_use calls. Write a clear final prose response using ONLY "
+                "the findings already present in the conversation."
+            )
+        )
 
         for attempt in range(1, self.max_attempts + 1):
             t0 = time.perf_counter()
@@ -221,7 +232,7 @@ class DeskLLMClient:
                     text, tool_calls, in_tok, out_tok = self._call_bedrock_with_tools(
                         messages=messages,
                         tools=tools,
-                        system_prompt=system_prompt,
+                        system_prompt=effective_sys,
                         max_tokens=max_tokens,
                         temperature=temperature,
                     )
@@ -229,9 +240,13 @@ class DeskLLMClient:
                     text, tool_calls, in_tok, out_tok = self._call_azure_with_tools(
                         messages=messages,
                         tools=tools,
-                        system_prompt=system_prompt,
+                        system_prompt=effective_sys,
                         max_tokens=max_tokens,
+                        allow_tool_calls=allow_tool_calls,
                     )
+
+                if not allow_tool_calls:
+                    tool_calls = []
 
                 latency_ms = (time.perf_counter() - t0) * 1000.0
                 cost_usd = estimate_cost_usd(self.config.model, in_tok, out_tok)
@@ -430,7 +445,7 @@ class DeskLLMClient:
         for msg in messages:
             role = msg.get("role")
             if role == "tool_results":
-                blocks = [
+                blocks: list[dict[str, Any]] = [
                     {
                         "type": "tool_result",
                         "tool_use_id": r["tool_call_id"],
@@ -439,6 +454,9 @@ class DeskLLMClient:
                     }
                     for r in msg.get("results", [])
                 ]
+                note = str(msg.get("note") or "").strip()
+                if note:
+                    blocks.append({"type": "text", "text": note})
                 converted.append({"role": "user", "content": blocks})
             elif role == "assistant" and msg.get("tool_calls"):
                 blocks = []
@@ -478,6 +496,9 @@ class DeskLLMClient:
                             "content": str(r["content"]),
                         }
                     )
+                note = str(msg.get("note") or "").strip()
+                if note:
+                    converted.append({"role": "user", "content": note})
             elif role == "assistant" and msg.get("tool_calls"):
                 txt = str(msg.get("content") or "").strip()
                 oai_calls = []
@@ -777,6 +798,7 @@ class DeskLLMClient:
         tools: list[dict[str, Any]],
         system_prompt: str,
         max_tokens: int,
+        allow_tool_calls: bool = True,
     ) -> tuple[str, list[dict[str, Any]], int, int]:
         client = OpenAI(
             base_url=self.config.azure_base_url,
@@ -804,6 +826,8 @@ class DeskLLMClient:
         }
         if azure_tools:
             kwargs["tools"] = azure_tools
+            if not allow_tool_calls:
+                kwargs["tool_choice"] = "none"
 
         response = client.chat.completions.create(**kwargs)
         msg = response.choices[0].message if response.choices else None

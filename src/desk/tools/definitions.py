@@ -46,6 +46,13 @@ class SearchPoliciesArgs(BaseModel):
     query: str = Field(min_length=1)
 
 
+class DraftEmailArgs(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    to: str = Field(min_length=1)
+    subject: str = Field(min_length=1)
+    body: str = Field(min_length=1)
+
+
 TOOL_ARG_MODELS: dict[str, type[BaseModel]] = {
     "get_order": GetOrderArgs,
     "list_orders": ListOrdersArgs,
@@ -53,6 +60,7 @@ TOOL_ARG_MODELS: dict[str, type[BaseModel]] = {
     "check_stock": CheckStockArgs,
     "calculate": CalculateArgs,
     "search_policies": SearchPoliciesArgs,
+    "draft_email": DraftEmailArgs,
 }
 
 
@@ -177,14 +185,14 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
             "surcharges, and GST totals. ALWAYS call this tool for any multiplication, percentage discount, "
             "or invoice arithmetic instead of computing numbers mentally. Supports +, -, *, /, //, %, **, "
             "parentheses, and functions round(x, n), min(...), max(...), abs(x). Pass plain numbers ONLY "
-            "(no '₹' currency symbols and no thousand-separator commas, e.g. '340 * 1875 * (1 - 0.12)')."
+            "(no '₹' currency symbols and no thousand-separator commas, e.g. '32400 * 0.05')."
         ),
         "parameters": {
             "type": "object",
             "properties": {
                 "expression": {
                     "type": "string",
-                    "description": "Valid arithmetic expression using plain numbers, e.g. '340 * 1875 * 0.88'.",
+                    "description": "Valid arithmetic expression using plain numbers, e.g. 'min(54125 * 0.05, 5000)'.",
                 }
             },
             "required": ["expression"],
@@ -194,11 +202,12 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
     {
         "name": "search_policies",
         "description": (
-            "Search Meridian Supply Co.'s official Markdown operating policies (returns, restocking fees, "
-            "bulk pricing discount tiers, shipping & >5-day delay SLA credits, hazardous goods carrier rules, "
-            "warranty coverage, refund approval thresholds, credit terms, and cancellations). "
-            "Automatically resolves superseded policy dates and returns chunk citations like [returns_2026.md#5]. "
-            "Always cite the returned [filename.md#chunk] ID when quoting policy rules."
+            "Agentic RAG policy search over Meridian Supply Co.'s official Markdown operating policies "
+            "(returns, restocking fees, bulk pricing discount tiers, shipping & >5-day delay SLA credits, "
+            "hazardous goods carrier rules, warranty coverage, refund approval thresholds, credit terms, "
+            "and cancellations). Automatically resolves superseded policy dates and returns chunk citations "
+            "like [shipping_and_delays.md#3]. You may call this tool again with a refined query if initial "
+            "chunks do not cover a secondary rule. Always cite the returned [filename.md#chunk] ID."
         ),
         "parameters": {
             "type": "object",
@@ -209,6 +218,33 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
                 }
             },
             "required": ["query"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "draft_email",
+        "description": (
+            "Save a customer or internal operations email draft to Meridian's local outbox/ folder "
+            "for review. Sends NOTHING over the network. Always verify all order IDs, live SKU stock "
+            "counts, calculated credits, and governing policy clauses BEFORE calling draft_email."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "to": {
+                    "type": "string",
+                    "description": "Recipient email address or customer contact identifier (e.g. 'procurement@apexindustries.in').",
+                },
+                "subject": {
+                    "type": "string",
+                    "description": "Clear, specific email subject line referencing relevant order ID(s).",
+                },
+                "body": {
+                    "type": "string",
+                    "description": "Complete professional email body citing verified order IDs, SKU stock statuses, credits, and policy clauses.",
+                },
+            },
+            "required": ["to", "subject", "body"],
             "additionalProperties": False,
         },
     },

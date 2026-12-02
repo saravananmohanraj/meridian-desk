@@ -454,3 +454,165 @@ If you ask me to continue in a new session, I'll fetch the three orders and chec
   Hard-coding that sequence in Python would make *us* the planner for one narrow prompt. Challenge 7 solves this generally with an autonomous ReAct agent loop and stop budgets.
 
 ---
+
+## Challenge 7 — The Agent Loop, From Scratch (`ch07`)
+_Executed: 2026-11-29 23:22:21_
+
+### Done-When 1: End-to-End Apex Industries Multi-Step Run & Step Trace
+- **Prompt:** `"For every Apex Industries order delayed more than 5 days, check whether the items are back in stock and draft an apology quoting the right policy clause."`
+- **Outcome:** `stopped_by=completed` | `steps=5` | `drafts_written=3` | `tokens=35754+3126` | `cost=$0.15415`
+- **Readable Per-Step Trace:**
+````text
+Agent Run Status: stopped_by=completed (Model finished naturally with final answer.) | steps=5
+  Step 1 [tool_calls] (tok=3133+164=3297 | $0.01186 | 18263ms):
+    -> list_orders({"customer": "Apex Industries", "status": "delayed", "limit": 50}) | status=OK | result=1063B | 3.6ms
+    -> search_policies({"query": "SLA credit for orders delayed more than 5 days past promised date"}) | status=OK | result=5287B | 15239.7ms
+  Step 2 [tool_calls] (tok=5968+153=6121 | $0.02020 | 2785ms):
+    -> get_order({"order_id": "MS-10315"}) | status=OK | result=656B | 2.9ms
+    -> get_order({"order_id": "MS-10210"}) | status=OK | result=621B | 2.6ms
+    -> get_order({"order_id": "MS-10105"}) | status=OK | result=621B | 4.0ms
+  Step 3 [tool_calls] (tok=7135+503=7638 | $0.02895 | 4039ms):
+    -> check_stock({"sku": "MS-PMP-0450"}) | status=OK | result=157B | 3.0ms
+    -> check_stock({"sku": "MS-PPE-0110"}) | status=OK | result=168B | 2.4ms
+    -> check_stock({"sku": "MS-ELC-0220"}) | status=OK | result=156B | 1.9ms
+    -> check_stock({"sku": "MS-FST-0080"}) | status=OK | result=166B | 1.6ms
+    -> check_stock({"sku": "MS-VLV-0200"}) | status=OK | result=149B | 1.6ms
+    -> check_stock({"sku": "MS-VLV-0150"}) | status=OK | result=154B | 2.4ms
+    -> calculate({"expression": "min(32400 * 0.05, 5000)"}) | status=OK | result=126B | 0.1ms
+    -> calculate({"expression": "min(28200 * 0.05, 5000)"}) | status=OK | result=126B | 0.1ms
+    -> calculate({"expression": "min(54125 * 0.05, 5000)"}) | status=OK | result=128B | 0.1ms
+  Step 4 [tool_calls] (tok=8587+1684=10271 | $0.05102 | 10530ms):
+    -> draft_email({"to": "procurement@apexindustries.in", "subject": "Apology for delay – Order MS-10315 (SLA credit under POL-SHP-2026 §4.2)", "body": "Dear Apex Industries Procurement Team,\n\nWe sincerely apologise that your order MS-10315 (promised 20 Nov 2026) has not shipped and is now 9 days past its promised date. The delay was caused by a missed carrier pickup (BlueDart Industrial), not by a stock shortage.\n\nIn line with Policy POL-SHP-2026 Section 4.2 [shipping_and_delays.md#3], we checked live warehouse stock for every line item:\n- MS-PMP-0450 Submersible Industrial Sump Pump (qty 2): IN STOCK (24 available), ready for immediate dispatch\n- MS-PPE-0110 Heavy-Duty Nitrile Chemical Gloves, Box of 50 (qty 5): IN STOCK (510 available), ready for immediate dispatch\nNo items are awaiting factory replenishment, so the full order can ship together.\n\nSLA credit: you qualify for a 5% SLA delay credit (capped at ₹5,000 per order). On the order total of ₹32,400, this is ₹1,620.00, applied to the invoice on shipment.\n\nThank you for your patience. We will confirm the new dispatch details shortly.\n\nRegards,\nDesk, Customer Operations\nMeridian Supply Co."}) | status=OK | result=406B | 2.5ms
+    -> draft_email({"to": "procurement@apexindustries.in", "subject": "Apology for delay – Order MS-10210 (SLA credit under POL-SHP-2026 §4.2)", "body": "Dear Apex Industries Procurement Team,\n\nWe sincerely apologise that your order MS-10210 (promised 18 Nov 2026) has not shipped and is now 11 days past its promised date.\n\nIn line with Policy POL-SHP-2026 Section 4.2 [shipping_and_delays.md#3], we checked live warehouse stock for every line item:\n- MS-FST-0080 M12 Structural Hex Bolt Pack, 100 pcs (qty 12): IN STOCK (640 available), available for immediate split-dispatch\n- MS-ELC-0220 3-Phase Motor Contactor 40A (qty 6): OUT OF STOCK (0 available), still awaiting factory replenishment\n\nWe can split-dispatch the bolt packs now via TCI Express Ground and send the contactors once they are restocked. Please tell us if you prefer to hold the whole order for a single shipment.\n\nSLA credit: you qualify for a 5% SLA delay credit (capped at ₹5,000 per order). On the order total of ₹28,200, this is ₹1,410.00, applied to the invoice on shipment.\n\nThank you for your patience.\n\nRegards,\nDesk, Customer Operations\nMeridian Supply Co."}) | status=OK | result=406B | 1.4ms
+    -> draft_email({"to": "procurement@apexindustries.in", "subject": "Apology for delay – Order MS-10105 (SLA credit under POL-SHP-2026 §4.2)", "body": "Dear Apex Industries Procurement Team,\n\nWe sincerely apologise that your order MS-10105 (promised 16 Nov 2026) has not shipped and is now 13 days past its promised date.\n\nIn line with Policy POL-SHP-2026 Section 4.2 [shipping_and_delays.md#3], we checked live warehouse stock for every line item:\n- MS-VLV-0200 2-Inch Brass Ball Valve (qty 15): IN STOCK (420 available), available for immediate split-dispatch\n- MS-VLV-0150 1.5-Inch Stainless Gate Valve (qty 8): OUT OF STOCK (0 available), still awaiting factory replenishment\n\nWe can split-dispatch the ball valves now via Gati Surface Cargo and send the gate valves once they are restocked. Please tell us if you prefer to hold the whole order for a single shipment.\n\nSLA credit: you qualify for a 5% SLA delay credit (capped at ₹5,000 per order). On the order total of ₹54,125, 5% is ₹2,706.25, which is under the cap. It will be applied to the invoice on shipment.\n\nThank you for your patience.\n\nRegards,\nDesk, Customer Operations\nMeridian Supply Co."}) | status=OK | result=406B | 1.0ms
+  Step 5 [final_answer] (tok=10931+622=11553 | $0.04212 | 5724ms) — Completed naturally
+````
+- **Sample Saved Draft in `data/outbox/` (`20261129_175154_280_Apology_for_delay_Order_MS-10315_SLA_cre.md`):**
+````text
+To: procurement@apexindustries.in
+Subject: Apology for delay – Order MS-10315 (SLA credit under POL-SHP-2026 §4.2)
+Created-UTC: 2026-11-29T17:51:54.280631+00:00
+Delivery-Status: DRAFT_SAVED_LOCAL_ONLY (NOT SENT)
+------------------------------------------------------------
+
+Dear Apex Industries Procurement Team,
+
+We sincerely apologise that your order MS-10315 (promised 20 Nov 2026) has not shipped and is now 9 days past its promised date. The delay was caused by a missed carrier pickup (BlueDart Industrial), not by a stock shortage.
+
+In line with Policy POL-SHP-2026 Section 4.2 [shipping_and_delays.md#3], we checked live warehouse stock for every line item:
+- MS-PMP-0450 Submersible Industrial Sump Pump (qty 2): IN STOCK (24 available), ready for immediate dispatch
+- MS-PPE-0110 Heavy-Duty Nitrile Chemical Gloves, Box of 50 (qty 5): IN STOCK (510 available), ready for immediate dispatch
+No items are awaiting factory replenishment, so the full order can ship together.
+
+SLA credit: you qualify for a 5% SLA delay credit (capped at ₹5,000 per order). On the order total of ₹32,400, this is ₹1,620.00, applied to the invoice on shipment.
+
+Thank you for your patience. We will confirm the new dispatch details shortly.
+
+Regards,
+Desk, Customer Operations
+Meridian Supply Co.
+````
+- **Final Agent Summary:**
+````text
+I drafted three apology emails, one for each delayed Apex Industries order. They're saved in the outbox and haven't been sent. I used `procurement@apexindustries.in` as the recipient, which was my assumption, so please confirm it's the right address.
+
+All three orders are more than 5 days past their promised date, so they fall under **POL-SHP-2026 Section 4.2** [shipping_and_delays.md#3]. That section requires a live stock check on every SKU, an apology that lists what is and isn't in stock, and a 5% SLA credit capped at ₹5,000 per order.
+
+| Order | Days late | Stock status | SLA credit |
+|---|---|---|---|
+| MS-10315 | 9 | Both items are in stock: sump pump MS-PMP-0450 (24 units) and nitrile gloves MS-PPE-0110 (510 units). The whole order can ship now. | ₹1,620.00 |
+| MS-10210 | 11 | Bolt packs MS-FST-0080 are in stock (640 units). The 40A motor contactor MS-ELC-0220 is out of stock (0 units). | ₹1,410.00 |
+| MS-10105 | 13 | Brass ball valve MS-VLV-0200 is in stock (420 units). The stainless gate valve MS-VLV-0150 is out of stock (0 units). | ₹2,706.25 |
+
+- **MS-10315:** The delay came from a missed carrier pickup, not a stock shortage. The email says so.
+- **MS-10210 and MS-10105:** The emails offer to split-dispatch the in-stock items now and ship the out-of-stock item once it's replenished. They also ask whether Apex would rather wait and receive everything in one shipment.
+- **Credits:** None of the three credits reaches the ₹5,000 cap. Each will be applied to the invoice when the order ships.
+````
+
+### Done-When 2: Impossible Task Budget Stop & Duplicate-Call Guard
+- **Impossible Task (`max_steps=2`):** `stopped_by=max_steps` — `Reached max_steps limit (2/2)`
+````text
+Agent Run Status: stopped_by=max_steps (Reached max_steps limit (2/2)) | steps=3
+  Step 1 [tool_calls] (tok=3193+245=3438 | $0.01325 | 3362ms):
+    -> get_order({"order_id": "MS-10001"}) | status=OK | result=729B | 2.8ms
+    -> get_order({"order_id": "MS-10002"}) | status=OK | result=450B | 2.3ms
+    -> get_order({"order_id": "MS-10003"}) | status=OK | result=602B | 2.5ms
+  Step 2 [tool_calls] (tok=4328+882=5210 | $0.02621 | 7051ms):
+    -> check_stock({"sku": "MS-VLV-0163"}) | status=OK | result=145B | 2.2ms
+    -> check_stock({"sku": "MS-PMP-0111"}) | status=OK | result=155B | 1.3ms
+    -> check_stock({"sku": "MS-PMP-0238"}) | status=OK | result=147B | 0.9ms
+    -> check_stock({"sku": "MS-PMP-0188"}) | status=OK | result=157B | 0.7ms
+    -> check_stock({"sku": "MS-PPE-0236"}) | status=OK | result=152B | 0.7ms
+    -> check_stock({"sku": "MS-PMP-0205"}) | status=OK | result=160B | 0.6ms
+    -> get_order({"order_id": "MS-10004"}) | status=OK | result=583B | 1.4ms
+    -> get_order({"order_id": "MS-10005"}) | status=OK | result=583B | 1.3ms
+    -> get_order({"order_id": "MS-10006"}) | status=OK | result=599B | 1.3ms
+  Step 3 [budget_stop_summary] (tok=6656+1438=8094 | $0.04154 | 11433ms) — max_steps: Reached max_steps limit (2/2)
+
+# Status report: search for MS-VLV-9999
+
+## 1. Why the run stopped
+The run hit its `max_steps` limit of 2 of 2. Step 1 fetched orders MS-10001 to MS-10003. Step 2 ran 6 stock checks and fetched MS-10004 to MS-10006. The limit was reached before the search finished. The task covers up to 500 orders at 3 per step, which is about 167 steps, so it could not have finished within this budget.
+
+## 2. Verified so far
+**MS-VLV-9999 has not been found.** I have checked only 6 of the 500 orders, MS-10001 to MS-10006. None of them contains it.
+
+| Order | Customer | Status | SKUs on the order |
+|---|---|---|---|
+| MS-10001 | Kaveri Heavy Engineering | processing | MS-VLV-0163, MS-PMP-0111, MS-PMP-0238 |
+| MS-10002 | Deccan Precision Works | delivered | MS-PMP-0188 |
+| MS-10003 | Sahyadri Infrastructure | delivered | MS-PPE-0236, MS-PMP-0205 |
+| MS-10004 | Konkan Fabrication Pvt Ltd | processing | MS-PMP-0121, MS-PIP-0248 |
+| MS-10005 | Godavari Steel & Alloys | delivered | MS-VLV-0230, MS-FST-0167 |
+| MS-10006 | Kaveri Heavy Engineering | shipped | MS-PMP-0149, MS-FST-0130 |
+
+**Live stock for the SKUs on MS-10001 to MS-10003:**
+- MS-VLV-0163: 88 in stock
+- MS-PMP-0111: 95 in stock
+- MS-PMP-0238: 92 in stock
+- MS-PMP-0188: 277 in stock
+- MS-PPE-0236: 313 in stock
+- MS-PMP-0205: **0 in stock (out of stock)**. It is on the already-delivered order MS-10003, so this is informational only.
+
+**Other details from the order data:**
+- MS-10001 is still "processing" and shows 30 days past its promised date.
+- MS-10004 is still "processing" and shows 70 days past its promised date.
+- MS-10006 is "shipped" and shows 48 days past its promised date.
+- I did not calculate any SLA credits, because that wasn't asked.
+- I drafted no emails.
+
+## 3. Not completed
+- **Stock checks for MS-10004 to MS-10006.** I did not check these SKUs: MS-PMP-0121, MS-PIP-0248, MS-VLV-0230, MS-FST-0167, MS-PMP-0149 and MS-FST-0130.
+- **Orders MS-10007 to MS-10500.** I have not retrieved any of these, so the order containing MS-VLV-9999 is still unknown.
+
+## Suggested next steps
+- **Search the catalog first.** `search_catalog("MS-VLV-9999")` might show whether the SKU exists and is discontinued. `check_stock("MS-VLV-9999")` would confirm its status directly.
+- **Narrow the order range.** `list_orders` can filter by customer or status, such as "cancelled" or "delayed". That could cut down the orders to inspect, although it doesn't return SKUs.
+- **Run with a larger budget.** If you still want the full sequential scan, I can resume at MS-10007 with a larger step budget.
+````
+- **Duplicate `(tool, args)` Detector Check:** `stopped_by=duplicate_call` — `Repeated identical tool call blocked: check_stock({"sku": "MS-VLV-0200"})`
+````text
+Agent Run Status: stopped_by=duplicate_call (Repeated identical tool call blocked: check_stock({"sku": "MS-VLV-0200"})) | steps=3
+  Step 1 [tool_calls] (tok=150+28=178 | $0.00090 | 16ms):
+    -> check_stock({"sku": "MS-VLV-0200"}) | status=OK | result=149B | 1.1ms
+  Step 2 [tool_calls] (tok=150+28=178 | $0.00090 | 15ms):
+    -> check_stock({"sku": "MS-VLV-0200"}) | status=ERR:DUPLICATE_CALL_BLOCKED | result=145B | 0.0ms
+  Step 3 [budget_stop_summary] (tok=180+42=222 | $0.00110 | 12ms) — duplicate_call: Repeated identical tool call blocked: check_stock({"sku": "MS-VLV-0200"})
+
+Stopped cleanly via duplicate_call detector after Step 1 verified MS-VLV-0200 stock (420 units) and Step 2 attempted to repeat the identical check_stock({'sku': 'MS-VLV-0200'}) call.
+````
+
+### Break It 1: Sharing Order Tools With a Teammate's IDE Assistant
+- **Observation:** All 7 Desk tools (`get_order`, `list_orders`, `search_catalog`, `check_stock`, `calculate`, `search_policies`, `draft_email`) are trapped inside our Python process (`src/desk/tools/implementations.py` + `ToolRegistry`).
+- **Why an IDE Assistant (Cursor / VS Code / Claude Desktop) Cannot Use Them:**
+  1. No standard wire transport (`stdio` or stateless HTTP JSON-RPC).
+  2. Schemas are coupled to internal `TOOL_ARG_MODELS` and `_to_bedrock_messages` / `_to_azure_messages` translators.
+  3. Database/Chroma file paths (`DESK_DATA_DIR`) and auth sit inside Desk's local CLI config rather than behind a scoped server boundary.
+
+### Break It 2 & 3: Third-Party Glue Count & The 5 Agents x 10 Systems Matrix
+- **Measured Custom Glue for ONE 3rd-Party Capability (`track_carrier_waybill`):** **31 non-blank lines** of custom glue (Pydantic validator + JSON schema dict + API auth wrapper + registry `_dispatch` branch + provider tool-call serialization).
+- **Scaling to `5` Agents and `10` Business Systems:**
+  - **Hard-Wired Custom Glue ($N \times M$):** `5 * 10` = **50 custom integrations** (~`1,550` lines of duplicated glue, 50 schema definitions, and 50 separate auth configurations).
+  - **With Model Context Protocol ($N + M$ in Challenge 8):** `5 + 10` = **15 reusable endpoints** (each system exposes 1 MCP server; any MCP-compatible agent or IDE assistant plugs in with zero custom tool glue).
+
+---

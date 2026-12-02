@@ -16,6 +16,7 @@ from desk.tools.implementations import (
     ToolExecutionError,
     calculate,
     check_stock,
+    draft_email,
     get_order,
     list_orders,
     search_catalog,
@@ -28,9 +29,10 @@ TOOL USAGE & OPERATIONAL RULES:
 1. Live Order Status & History: Always call `get_order(order_id)` for specific order IDs (e.g. MS-10422) or `list_orders(customer, status)` for customer order searches. Never guess order statuses or dates.
 2. Catalog & Warehouse Stock: Use `search_catalog(query, filters)` to find SKUs, specs, and unit prices, and `check_stock(sku)` to verify live warehouse inventory.
 3. Deterministic Arithmetic: ALWAYS call `calculate(expression)` for any discount, subtotal, credit, or tax calculation. Never rely on mental arithmetic.
-4. Policy Grounding & Citations: Always call `search_policies(query)` when answering policy questions (returns, restocking fees, bulk discount tiers, >5-day shipping delay SLAs, hazmat rules, refunds, warranties, cancellations) and cite inline `[filename.md#chunk]` IDs returned by the tool. When a policy chunk includes a `supersedes` field, state both the governing effective date and which older policy it supersedes.
-5. Simultaneous Tool Calls: When a request needs two or more independent facts at once (for example, checking a policy tier AND running `calculate`, or checking stock on two known SKUs), emit multiple tool calls in the same turn.
-6. Error Handling: If a tool returns `ok: false` (such as `ORDER_NOT_FOUND` or `SKU_NOT_FOUND`), report the issue clearly and politely to the user without fabricating data."""
+4. Policy Grounding & Citations: Always call `search_policies(query)` when answering policy questions and cite inline `[filename.md#chunk]` IDs returned by the tool. When a policy chunk includes a `supersedes` field, state both the governing effective date and which older policy it supersedes.
+5. Draft Emails: Use `draft_email(to, subject, body)` to save outbound customer drafts to `outbox/` once all required order, stock, math, and policy facts are verified.
+6. Simultaneous Tool Calls: Emit multiple independent tool calls in the same step whenever possible.
+7. Error Handling: If a tool returns `ok: false`, report the issue clearly without fabricating data."""
 
 
 @dataclass
@@ -43,6 +45,10 @@ class ToolCallRecord:
     latency_ms: float
     result_json: str
 
+    @property
+    def result_bytes(self) -> int:
+        return len(self.result_json.encode("utf-8"))
+
 
 @dataclass
 class SingleRoundOutcome:
@@ -54,14 +60,22 @@ class SingleRoundOutcome:
 class ToolRegistry:
     """Validates arguments, executes domain tools without crashing, and logs every call."""
 
-    def __init__(self, data_dir: Path, log_path: Path | None = None) -> None:
+    def __init__(
+        self,
+        data_dir: Path,
+        log_path: Path | None = None,
+        enabled_tools: set[str] | None = None,
+    ) -> None:
         self.data_dir = data_dir
         self.log_path = log_path or (data_dir / "output" / "tool_calls.jsonl")
+        self.enabled_tools = enabled_tools
         self._retriever: AdvancedRAGRetriever | None = None
 
     @property
     def definitions(self) -> list[dict[str, Any]]:
-        return TOOL_DEFINITIONS
+        if self.enabled_tools is None:
+            return TOOL_DEFINITIONS
+        return [t for t in TOOL_DEFINITIONS if t["name"] in self.enabled_tools]
 
     def _get_retriever(self) -> AdvancedRAGRetriever:
         if self._retriever is None:
@@ -74,10 +88,12 @@ class ToolRegistry:
         error_code: str | None = None
 
         try:
-            if name not in TOOL_ARG_MODELS:
+            if name not in TOOL_ARG_MODELS or (
+                self.enabled_tools is not None and name not in self.enabled_tools
+            ):
                 raise ToolExecutionError(
                     "UNKNOWN_TOOL",
-                    f"Tool '{name}' is not registered. Available tools: {sorted(TOOL_ARG_MODELS.keys())}",
+                    f"Tool '{name}' is not available.",
                 )
 
             if not isinstance(raw_arguments, dict) or "_malformed_json" in raw_arguments:
@@ -163,6 +179,13 @@ class ToolRegistry:
                 query=validated_args.query,
                 retriever=self._get_retriever(),
             )
+        if name == "draft_email":
+            return draft_email(
+                data_dir=self.data_dir,
+                to=validated_args.to,
+                subject=validated_args.subject,
+                body=validated_args.body,
+            )
         raise ToolExecutionError("UNKNOWN_TOOL", f"Unhandled tool '{name}'.")
 
     def _append_audit_log(self, record: ToolCallRecord) -> None:
@@ -175,7 +198,7 @@ class ToolRegistry:
             "ok": record.ok,
             "error_code": record.error_code,
             "latency_ms": record.latency_ms,
-            "result_bytes": len(record.result_json.encode("utf-8")),
+            "result_bytes": record.result_bytes,
         }
         with self.log_path.open("a", encoding="utf-8") as f:
             f.write(json.dumps(entry, ensure_ascii=False) + "\n")
@@ -194,7 +217,6 @@ def run_single_tool_turn(
     """Challenge 6 single round-trip: Request -> Tool Call(s) -> Validate & Run -> Final Answer."""
     messages: list[dict[str, Any]] = [*(prior_history or []), {"role": "user", "content": question}]
 
-    # Step 1: First model call (may emit 0, 1, or multiple simultaneous tool calls)
     resp_1 = client.generate_with_tools(
         messages=messages,
         tools=registry.definitions,
@@ -207,7 +229,6 @@ def run_single_tool_turn(
     if not resp_1.tool_calls:
         return SingleRoundOutcome(response=resp_1)
 
-    # Step 2: Validate and execute all Round-1 tool calls (never crashes)
     executed_records = registry.execute_batch(resp_1.tool_calls)
     messages.append(
         {
@@ -231,7 +252,6 @@ def run_single_tool_turn(
         }
     )
 
-    # Step 3: Return Round-1 results to the model for the final answer
     resp_2 = client.generate_with_tools(
         messages=messages,
         tools=registry.definitions,
@@ -247,7 +267,6 @@ def run_single_tool_turn(
     blocked_calls: list[dict[str, Any]] = []
     final_text = resp_2.text
 
-    # If a multi-step task asks for a 2nd round of tools, block execution and force a summary of Round 1
     if resp_2.tool_calls:
         blocked_calls = list(resp_2.tool_calls)
         messages.append(
@@ -271,26 +290,23 @@ def run_single_tool_turn(
                                 "error_code": "SINGLE_ROUND_LIMIT_REACHED",
                                 "message": (
                                     "Challenge 6 supports only ONE round of tool execution. "
-                                    "Do NOT request further tools. Summarize what Round 1 found and "
-                                    "explicitly list which dependent tool steps could not be completed."
+                                    "Summarize Round 1 results and remaining unexecuted steps."
                                 ),
                             }
                         ),
                     }
                     for tc in resp_2.tool_calls
                 ],
+                "note": "Stop calling tools now and summarize Round 1 results.",
             }
         )
         resp_summary = client.generate_with_tools(
             messages=messages,
             tools=registry.definitions,
-            system_prompt=(
-                f"{system_prompt}\n"
-                "CRITICAL: Tool execution budget (1 round) is finished. Do NOT emit any tool calls; "
-                "write a clear prose response summarizing Round 1 results and remaining unexecuted steps."
-            ),
+            system_prompt=system_prompt,
             max_tokens=max_tokens,
             temperature=temperature,
+            allow_tool_calls=False,
         )
         total_in += resp_summary.input_tokens
         total_out += resp_summary.output_tokens
