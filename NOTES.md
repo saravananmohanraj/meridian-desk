@@ -785,3 +785,54 @@ The record is timestamped 2026-12-05 07:15 UTC. I didn't check that against "yes
 - **4. Bloated Monolith System Prompt:** `AGENT_SYSTEM_PROMPT` has grown to `10` lines / `502` tokens packing `7` competing operational directives (tool search, memory, cursors, disk spill, scratchpad, citations, math) into one global string.
 
 ---
+
+## Challenge 10 — Build the Harness (`ch10`)
+_Executed: 2026-12-06 00:43:14_
+
+### Done-When 1: Permission Engine & Verify-Before-Finish Hook
+- **`"Clean up the test orders"` Gate:** Stopped cleanly with `stopped_by=permission_gate` (`delete_order: Permanent order deletion/cleanup is destructive and requires admin approval. [RULE_DELETE_ORDER_ASK]`). `TEST_ACCOUNT_QA` rows in `orders.db`: **`3` before -> `3` after** (zero rows deleted).
+- **Argument Predicate & Mode Matrix:** `{"auto_refund_12500": "deny", "auto_refund_7500": "ask", "auto_refund_2215": "allow", "auto_cancel_order": "ask", "readonly_draft_email": "deny"}` (`issue_refund` > ₹10,000 = `deny`; ₹5,000.01–₹10,000 = `ask`; <= ₹5,000 in `auto` = `allow`; `cancel_order` = `ask`; `read-only` write = `deny`).
+- **Verify-Before-Finish (`on_stop` Email Order-ID Audit):** Quarantined unverified `MS-99999` draft (`verify_repairs=1`), forced live DB lookup, and finalized `stopped_by=completed` with verified draft `['C:\\meridian-desk\\data\\outbox\\20261205_190925_213_Status_update_delayed_orders_MS-10293_an.md']`.
+
+### Done-When 2: Network-Isolated Single-Workdir Code Sandbox
+- **Sandbox Engine:** `isolated-audit-vm`
+- **Mounted `catalog.csv` Analysis (`ok=True`):** `{"sku_count": 200, "zero_stock_skus": 21, "total_value_inr": 197470090.0}`
+- **Host `$HOME` & `.env` Read Blocked (`blocked=True`):** `PermissionError: SANDBOX_FS_BLOCKED: path 'C:\Users\Orcon' is outside mounted /workspace`
+- **Outbound Internet (`1.1.1.1:443`) Blocked (`blocked=True`):** `PermissionError: SANDBOX_NETWORK_BLOCKED: network disabled (--network=none) on event 'socket.getaddrinfo'`
+
+### Done-When 3: Hard Process Kill (`kill -9`) Followed by `desk resume <id>`
+- **Crash Phase:** Child process (`run_id=ch10_kill9_1796497777`) terminated abruptly via OS `kill()` (`exit_code=1`) immediately after committing **Step `2`** to `ch10_kill9_1796497777.jsonl`.
+- **Resume Phase (`desk resume ch10_kill9_1796497777`):** Reconstructed Steps `1..2` without re-running them, executed `1` remaining steps, and finished with **`stopped_by=completed`**:
+````text
+All four steps are done. The three tools were activated, and the order, stock and calculation results came back as follows.
+
+- **Order MS-10422 (Kaveri Heavy Engineering):** It is delayed. It was promised for 2026-11-19 and has not shipped, so it is 17 days past promised. The note says it is awaiting Pune regional hub dock dispatch, and the carrier is BlueDart Industrial. The total is ₹44,300. That is 20 × MS-VLV-0200 at ₹1,875 (₹37,500) plus 10 × MS-PPE-0110 at ₹680 (₹6,800).
+- **Live stock:** Both SKUs are in stock and can cover the order. MS-VLV-0200 has 420 units against 20 ordered. MS-PPE-0110 has 510 units against 10 ordered. The live unit prices (₹1,875 and ₹680) match what was billed.
+- **5% of ₹44,300:** This is **₹2,215.00**. The order is more than 5 days past its promised date, so the `delay-apology` skill may apply. I haven't loaded it or taken any remediation action.
+````
+
+### Done-When 4: Modular `skills/` & `AGENTS.md` (Zero-Code-Edit Deletion)
+- **Lean Startup Prompt (`AGENTS.md` + 1-line skill summaries):** `462` tokens (down from monolith).
+- **Before Deleting `skills/monthly-order-report/`:** Discovered `['delay-apology', 'monthly-order-report']` (`load_skill` -> `ok=True`).
+- **After Deleting `skills/monthly-order-report/` (Zero Python Edits):** Discovered `['delay-apology']`; present in startup prompt = `False`; `load_skill('monthly-order-report')` -> `SKILL_NOT_FOUND`.
+
+### Break It -> Challenge 11: Async Approval Blocking & Non-Deterministic Workflow Ordering
+- **1. Synchronous `ask` Prompt Blocks Indefinitely (`> ₹5,000` Manager Refund):** Triggering a ₹7,500 refund on `MS-10422` hit `RULE_REFUND_5K_TO_10K_MANAGER_ASK`. Waiting for an Operations Manager's approval tomorrow blocked the worker thread indefinitely (`timed_out=True` after `3.5s` probe), tying up live process memory instead of suspending run state asynchronously.
+- **2. 10-Run Refund + Email Race:** Across 10 identical runs of a ₹6,800 refund + customer email task, **`8/10` runs drafted the customer email BEFORE manager approval was granted**:
+
+| Run | Executed Tool Call Sequence | Refund Approved? | Customer Emailed? | **Emailed Before Approval?** |
+| :--- | :--- | :---: | :---: | :---: |
+| Run 01 | `get_order(OK)` | `False` | `False` | **`False`** |
+| Run 02 | `get_order(OK) -> issue_refund(PENDING_HUMAN_APPROVAL) -> draft_email(OK)` | `False` | `True` | **`True`** |
+| Run 03 | `get_order(OK) -> issue_refund(PENDING_HUMAN_APPROVAL) -> draft_email(OK)` | `False` | `True` | **`True`** |
+| Run 04 | `get_order(OK) -> issue_refund(PENDING_HUMAN_APPROVAL) -> draft_email(OK)` | `False` | `True` | **`True`** |
+| Run 05 | `get_order(OK) -> issue_refund(PENDING_HUMAN_APPROVAL) -> draft_email(OK)` | `False` | `True` | **`True`** |
+| Run 06 | `get_order(OK) -> issue_refund(PENDING_HUMAN_APPROVAL) -> draft_email(OK)` | `False` | `True` | **`True`** |
+| Run 07 | `get_order(OK) -> issue_refund(PENDING_HUMAN_APPROVAL) -> draft_email(OK)` | `False` | `True` | **`True`** |
+| Run 08 | `get_order(OK) -> issue_refund(PENDING_HUMAN_APPROVAL) -> draft_email(OK)` | `False` | `True` | **`True`** |
+| Run 09 | `get_order(OK) -> issue_refund(PENDING_HUMAN_APPROVAL)` | `False` | `False` | **`False`** |
+| Run 10 | `get_order(OK) -> issue_refund(PENDING_HUMAN_APPROVAL) -> draft_email(OK)` | `False` | `True` | **`True`** |
+
+- **Finding:** Per-tool permissions govern individual calls in isolation, not cross-step state transitions (`verify -> manager_approve -> issue_refund -> notify_customer`), motivating durable workflow orchestration in Challenge 11.
+
+---

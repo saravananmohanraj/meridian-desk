@@ -9,16 +9,27 @@ from typing import Any
 
 from desk.llm.client import DeskLLMClient, estimate_token_count
 
-# Never capture opaque pagination cursors into verified_ids so old pages are never re-injected
 ID_EXTRACT_RE = re.compile(
     r"\b(?:MS-\d{5}|MS-[A-Z]{3}-\d{4}|POL-[A-Z]{3}-\d{4}|TIER-\d+|UN\d{4})\b"
 )
 
 
+def compose_startup_prompt(
+    agents_md_path: Path | None,
+    skill_registry: Any | None,
+    fallback_prompt: str,
+) -> str:
+    """Assemble lean startup system prompt from AGENTS.md + 1-line skill summaries."""
+    base = fallback_prompt
+    if agents_md_path is not None and agents_md_path.is_file():
+        base = agents_md_path.read_text(encoding="utf-8").strip()
+    if skill_registry is not None:
+        return f"{base}\n\n{skill_registry.render_startup_index()}"
+    return base
+
+
 @dataclass
 class StepTokenBreakdown:
-    """Per-step token budget meter across the four context buckets."""
-
     system_tokens: int = 0
     tools_tokens: int = 0
     history_tokens: int = 0
@@ -47,8 +58,6 @@ class ContextEngineeringConfig:
 
 
 class ContextBudgetMeter:
-    """Computes exact token counts per step across system, tools, history, and tool_results."""
-
     @staticmethod
     def measure(
         system_prompt: str,
@@ -84,8 +93,6 @@ class ContextBudgetMeter:
 
 
 class ToolResultHygiene:
-    """Truncates/paginates oversized tool outputs and spills full payloads to disk with a handle."""
-
     def __init__(self, artifacts_dir: Path, max_inline_chars: int = 1200, preview_items: int = 4) -> None:
         self.artifacts_dir = artifacts_dir
         self.max_inline_chars = max_inline_chars
@@ -116,7 +123,6 @@ class ToolResultHygiene:
                 "file_handle": artifact_path,
                 "total_chars": len(raw_json),
                 "preview": raw_json[: self.max_inline_chars - 250] + "...",
-                "pagination_hint": f"Call read_spilled_result(artifact_id='{artifact_id}', offset=0, limit=10) for full segments.",
             }
 
         if not isinstance(data, dict):
@@ -125,7 +131,6 @@ class ToolResultHygiene:
                 "spilled_to_disk": True,
                 "artifact_id": artifact_id,
                 "file_handle": artifact_path,
-                "item_count": len(data) if isinstance(data, list) else 1,
                 "preview": data[: self.preview_items] if isinstance(data, list) else str(data)[:500],
             }
 
@@ -159,18 +164,15 @@ class ToolResultHygiene:
                     head_items.append(trimmed)
                 else:
                     head_items.append(entry)
-
             summary["list_field"] = list_key
             summary["total_items"] = total_len
             summary["showing_range"] = f"0..{min(self.preview_items, total_len) - 1} of {total_len}"
             summary[f"{list_key}_preview"] = head_items
             summary["pagination_hint"] = (
-                f"Full {total_len} items saved to disk. Call "
-                f"read_spilled_result(artifact_id='{artifact_id}', offset={self.preview_items}, limit=10) to page further."
+                f"Call read_spilled_result(artifact_id='{artifact_id}', offset={self.preview_items}, limit=10) to page further."
             )
         else:
             summary["preview"] = raw_json[:600] + "..."
-
         return summary
 
     def read_spilled_page(self, artifact_id: str, offset: int = 0, limit: int = 10) -> dict[str, Any]:
@@ -183,10 +185,7 @@ class ToolResultHygiene:
             return {
                 "ok": False,
                 "error_code": "ARTIFACT_NOT_FOUND",
-                "message": (
-                    f"Artifact '{artifact_id}' is missing or not a file. "
-                    f"Pass an exact filename from recent artifacts: {recent}"
-                ),
+                "message": f"Artifact '{artifact_id}' missing. Available: {recent}",
             }
 
         raw = target.read_text(encoding="utf-8")
@@ -224,8 +223,6 @@ class ToolResultHygiene:
 
 
 class ScratchpadManager:
-    """Manages persistent notes.md working scratchpad and post-compaction re-reads."""
-
     def __init__(self, notes_path: Path) -> None:
         self.notes_path = notes_path
         self.notes_path.parent.mkdir(parents=True, exist_ok=True)
@@ -245,6 +242,10 @@ class ScratchpadManager:
             f"- Run initialized.\n"
         )
         self.notes_path.write_text(content, encoding="utf-8")
+
+    def restore_text(self, text: str) -> None:
+        if text.strip():
+            self.notes_path.write_text(text, encoding="utf-8")
 
     def read(self) -> str:
         if not self.notes_path.exists():
@@ -271,9 +272,7 @@ class ScratchpadManager:
 
         return existing.rstrip(), "- Active", [], ["- Run initialized."]
 
-    def _write_sections(
-        self, head: str, prog_line: str, findings: list[str], notes: list[str]
-    ) -> str:
+    def _write_sections(self, head: str, prog_line: str, findings: list[str], notes: list[str]) -> str:
         while len(notes) > 1 and len("\n".join(notes)) > 450:
             notes.pop(0)
         find_body = "\n".join(findings) if findings else "- None recorded yet."
@@ -291,20 +290,13 @@ class ScratchpadManager:
         clean_note = " ".join(note.strip().split())[:220]
         if not clean_note:
             return {"ok": False, "error_code": "EMPTY_NOTE", "message": "Scratchpad note cannot be empty."}
-
         head, prog_line, findings, notes = self._split_sections()
         if mode.strip().lower() == "replace_notes":
             notes = [f"- {clean_note}"]
         else:
             notes.append(f"- {clean_note}")
-
         updated = self._write_sections(head, prog_line, findings, notes)
-        return {
-            "ok": True,
-            "notes_path": str(self.notes_path),
-            "chars": len(updated),
-            "status": "scratchpad_updated",
-        }
+        return {"ok": True, "notes_path": str(self.notes_path), "chars": len(updated), "status": "scratchpad_updated"}
 
     def set_progress_line(self, progress_text: str, append_finding: str | None = None) -> None:
         head, _, findings, notes = self._split_sections()
@@ -328,8 +320,6 @@ class RollingCompactionState:
 
 
 class HistoryCompactor:
-    """Summarizes older turns while purging stale tool JSON and re-reading notes.md post-compaction."""
-
     def __init__(self, scratchpad: ScratchpadManager, client: DeskLLMClient | None = None) -> None:
         self.scratchpad = scratchpad
         self.client = client
@@ -342,7 +332,6 @@ class HistoryCompactor:
         keep_recent_steps: int = 2,
         use_llm: bool = False,
     ) -> tuple[list[dict[str, Any]], str]:
-        """Compact middle assistant/tool_results pairs while keeping Bedrock/Azure role alternation valid."""
         tail_msg_count = max(2, keep_recent_steps * 2)
         if len(messages) <= 1 + tail_msg_count:
             return messages, ""
@@ -394,7 +383,6 @@ class HistoryCompactor:
                 question=digest_prompt,
                 system_prompt="Produce an ultra-compact factual state summary preserving exact IDs, counts, and open items.",
                 max_tokens=240,
-                temperature=0.0,
             )
             self.state.decisions_and_actions.append(resp.text.strip())
         elif step_summaries:
@@ -406,9 +394,7 @@ class HistoryCompactor:
         if len(self.state.decisions_and_actions) > 4:
             self.state.decisions_and_actions = self.state.decisions_and_actions[-4:]
 
-        # Re-read notes.md scratchpad from disk post-compaction so pinned Step-1 rules survive 60+ steps
         reread_notes = self.scratchpad.read()
-
         sorted_ids = sorted(self.state.verified_ids)
         ids_display = ", ".join(sorted_ids[-15:])
         decisions_block = "\n".join(f"- {d[:180]}" for d in self.state.decisions_and_actions)
@@ -423,9 +409,7 @@ class HistoryCompactor:
             f"Open Items: {self.state.open_items}\n"
             f"===================================================="
         )
-
-        new_messages = [{"role": "user", "content": compacted_header}, *recent_tail]
-        return new_messages, reread_notes
+        return [{"role": "user", "content": compacted_header}, *recent_tail], reread_notes
 
 
 META_TOOL_NAMES = {
@@ -433,11 +417,13 @@ META_TOOL_NAMES = {
     "read_spilled_result",
     "update_scratchpad",
     "read_scratchpad",
+    "load_skill",
+    "run_python_sandbox",
 }
 
 
 class OnDemandToolManager:
-    """Exposes 4 lightweight meta-tools upfront and loads MCP tool schemas only when searched."""
+    """Exposes workspace & harness meta-tools and loads MCP tool schemas only when searched."""
 
     def __init__(
         self,
@@ -445,38 +431,38 @@ class OnDemandToolManager:
         hygiene: ToolResultHygiene,
         scratchpad: ScratchpadManager,
         max_active_tools: int = 12,
+        skill_registry: Any | None = None,
+        sandbox: Any | None = None,
     ) -> None:
         self._catalog: dict[str, dict[str, Any]] = {t["name"]: t for t in all_backend_defs}
         self._active_order: list[str] = []
         self.hygiene = hygiene
         self.scratchpad = scratchpad
         self.max_active_tools = max_active_tools
+        self.skill_registry = skill_registry
+        self.sandbox = sandbox
 
     @property
-    def total_catalog_count(self) -> int:
-        return len(self._catalog)
+    def active_order(self) -> list[str]:
+        return list(self._active_order)
+
+    def restore_active_order(self, names: list[str]) -> None:
+        self._active_order = [n for n in names if n in self._catalog]
 
     def meta_definitions(self) -> list[dict[str, Any]]:
-        return [
+        defs: list[dict[str, Any]] = [
             {
                 "name": "search_tools",
                 "description": (
                     f"Search Desk's catalog of {len(self._catalog)} MCP tools (orders, stock, catalog, "
-                    "math, policies, email drafts, customer long-term memory, ERP/WMS/CRM) by keyword and "
-                    "dynamically load matching tool schemas into your active session. Call this FIRST whenever "
-                    "you need a domain or customer-memory tool that is not yet loaded."
+                    "math, policies, email drafts, refunds, cancellations, cleanup, customer memory) "
+                    "and load matching schemas into your active session."
                 ),
                 "parameters": {
                     "type": "object",
                     "properties": {
-                        "query": {
-                            "type": "string",
-                            "description": "Keywords for tools needed, e.g. 'orders stock policy draft' or 'customer memory courier'.",
-                        },
-                        "top_k": {
-                            "type": "integer",
-                            "description": "Max tools to activate (1 to 8, default 6).",
-                        },
+                        "query": {"type": "string", "description": "Keywords for tools needed."},
+                        "top_k": {"type": "integer", "description": "Max tools to activate (default 6)."},
                     },
                     "required": ["query"],
                     "additionalProperties": False,
@@ -484,15 +470,13 @@ class OnDemandToolManager:
             },
             {
                 "name": "read_spilled_result",
-                "description": (
-                    "Paginate through a large tool output JSON file that was spilled to disk by tool-result hygiene."
-                ),
+                "description": "Paginate through a large tool output JSON file spilled to disk.",
                 "parameters": {
                     "type": "object",
                     "properties": {
-                        "artifact_id": {"type": "string", "description": "Spilled artifact filename."},
-                        "offset": {"type": "integer", "description": "Starting item index (default 0)."},
-                        "limit": {"type": "integer", "description": "Items per page (default 10, max 25)."},
+                        "artifact_id": {"type": "string"},
+                        "offset": {"type": "integer"},
+                        "limit": {"type": "integer"},
                     },
                     "required": ["artifact_id"],
                     "additionalProperties": False,
@@ -500,18 +484,12 @@ class OnDemandToolManager:
             },
             {
                 "name": "update_scratchpad",
-                "description": (
-                    "Append or update running tallies, verified IDs, or pinned constraints in notes.md. "
-                    "notes.md is automatically re-read after every history compaction."
-                ),
+                "description": "Append or update running tallies, verified IDs, or pinned constraints in notes.md.",
                 "parameters": {
                     "type": "object",
                     "properties": {
-                        "note": {"type": "string", "description": "Concise finding, tally, or rule to persist."},
-                        "mode": {
-                            "type": "string",
-                            "description": "'append' (default) or 'replace_notes' to overwrite working notes.",
-                        },
+                        "note": {"type": "string"},
+                        "mode": {"type": "string"},
                     },
                     "required": ["note"],
                     "additionalProperties": False,
@@ -520,23 +498,65 @@ class OnDemandToolManager:
             {
                 "name": "read_scratchpad",
                 "description": "Read the current contents of notes.md working scratchpad from disk.",
-                "parameters": {
-                    "type": "object",
-                    "properties": {},
-                    "required": [],
-                    "additionalProperties": False,
-                },
+                "parameters": {"type": "object", "properties": {}, "required": [], "additionalProperties": False},
             },
         ]
 
-    def active_definitions(self) -> list[dict[str, Any]]:
+        if self.skill_registry is not None:
+            defs.append(
+                {
+                    "name": "load_skill",
+                    "description": (
+                        "Load the full SKILL.md playbook and bundled helper scripts for a modular skill "
+                        "listed in your startup summary (e.g. 'delay-apology' or 'monthly-order-report')."
+                    ),
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "skill_name": {"type": "string", "description": "Exact skill name from startup index."}
+                        },
+                        "required": ["skill_name"],
+                        "additionalProperties": False,
+                    },
+                }
+            )
+
+        if self.sandbox is not None:
+            defs.append(
+                {
+                    "name": "run_python_sandbox",
+                    "description": (
+                        "Execute Python data-analysis code inside a network-isolated container/sandbox mounting "
+                        "ONLY a single ephemeral /workspace directory (e.g. 'catalog.csv' or skill scripts)."
+                    ),
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "code": {"type": "string", "description": "Standalone Python script printing results to stdout."},
+                            "mount_files": {
+                                "type": "array",
+                                "items": {"type": "string"},
+                                "description": "Files to copy into /workspace (e.g. ['catalog.csv']).",
+                            },
+                        },
+                        "required": ["code"],
+                        "additionalProperties": False,
+                    },
+                }
+            )
+        return defs
+
+    def active_definitions(self, include_search_meta: bool = True) -> list[dict[str, Any]]:
+        metas = self.meta_definitions()
+        if not include_search_meta:
+            metas = [m for m in metas if m["name"] != "search_tools"]
+            return [*metas, *self._catalog.values()]
         loaded = [self._catalog[name] for name in self._active_order if name in self._catalog]
-        return [*self.meta_definitions(), *loaded]
+        return [*metas, *loaded]
 
     def activate_by_search(self, query: str, top_k: int = 6) -> dict[str, Any]:
         q_tokens = [tok for tok in re.findall(r"[a-z0-9_]+", query.lower()) if len(tok) > 1]
         scored: list[tuple[float, str]] = []
-
         for name, tdef in self._catalog.items():
             name_low = name.lower()
             desc_low = str(tdef.get("description", "")).lower()
@@ -554,12 +574,10 @@ class OnDemandToolManager:
         scored.sort(key=lambda pair: pair[0], reverse=True)
         k = min(max(1, top_k), 8)
         chosen = [name for _, name in scored[:k]]
-
         for name in chosen:
             if name in self._active_order:
                 self._active_order.remove(name)
             self._active_order.append(name)
-
         while len(self._active_order) > self.max_active_tools:
             self._active_order.pop(0)
 
@@ -576,10 +594,7 @@ class OnDemandToolManager:
 
     def execute_meta_tool(self, name: str, args: dict[str, Any]) -> dict[str, Any]:
         if name == "search_tools":
-            return self.activate_by_search(
-                query=str(args.get("query", "")),
-                top_k=int(args.get("top_k", 6) or 6),
-            )
+            return self.activate_by_search(query=str(args.get("query", "")), top_k=int(args.get("top_k", 6) or 6))
         if name == "read_spilled_result":
             return self.hygiene.read_spilled_page(
                 artifact_id=str(args.get("artifact_id", "")),
@@ -587,11 +602,14 @@ class OnDemandToolManager:
                 limit=int(args.get("limit", 10) or 10),
             )
         if name == "update_scratchpad":
-            return self.scratchpad.update(
-                note=str(args.get("note", "")),
-                mode=str(args.get("mode", "append") or "append"),
-            )
+            return self.scratchpad.update(note=str(args.get("note", "")), mode=str(args.get("mode", "append") or "append"))
         if name == "read_scratchpad":
-            text = self.scratchpad.read()
-            return {"ok": True, "notes_md": text}
+            return {"ok": True, "notes_md": self.scratchpad.read()}
+        if name == "load_skill" and self.skill_registry is not None:
+            return self.skill_registry.load_skill(str(args.get("skill_name", "")))
+        if name == "run_python_sandbox" and self.sandbox is not None:
+            raw_mounts = args.get("mount_files")
+            mounts = [str(x) for x in raw_mounts] if isinstance(raw_mounts, list) else ["catalog.csv"]
+            res = self.sandbox.execute_python(code=str(args.get("code", "")), mount_files=mounts)
+            return res.to_dict()
         return {"ok": False, "error_code": "UNKNOWN_META_TOOL", "message": f"Unknown meta tool '{name}'."}

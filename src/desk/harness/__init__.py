@@ -1,0 +1,1 @@
+"""Challenge 10 Runtime Harness: permissions, hooks, isolated sandbox, skills, and JSONL resume."""

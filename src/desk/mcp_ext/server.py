@@ -8,11 +8,10 @@ import json
 import os
 import sqlite3
 import sys
-from datetime import date
+from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Any
 
-# Keep stdio JSON-RPC stdout completely clean of progress bars, telemetry, and model logs
 os.environ.setdefault("ANONYMIZED_TELEMETRY", "False")
 os.environ.setdefault("HF_HUB_DISABLE_PROGRESS_BARS", "1")
 os.environ.setdefault("HF_HUB_DISABLE_SYMLINKS_WARNING", "1")
@@ -55,6 +54,9 @@ TOOL_SCOPES: dict[str, str] = {
     "draft_email": "write",
     "save_customer_memory": "write",
     "update_customer_memory": "write",
+    "cancel_order": "write",
+    "delete_order": "write",
+    "issue_refund": "write",
 }
 
 _RETRIEVER_CACHE: dict[str, Any] = {}
@@ -104,7 +106,7 @@ def _parse_cursor(cursor: str) -> int:
 
 def _scan_orders_cursor_impl(data_dir: Path, cursor: str = "START", batch_size: int = 8) -> dict[str, Any]:
     offset = _parse_cursor(cursor)
-    step_size = min(max(1, batch_size), 8)  # 63 pages across 500 orders -> 65+ total agent steps
+    step_size = min(max(1, batch_size), 8)
     db_path = data_dir / "orders.db"
     if not db_path.exists():
         raise ToolExecutionError("DATABASE_MISSING", f"Orders DB missing at {db_path}")
@@ -144,13 +146,7 @@ def _scan_orders_cursor_impl(data_dir: Path, cursor: str = "START", batch_size: 
             delayed_items.append(f"{oid}({tot:.0f} INR,{days_late}d late)")
             batch_non_qa_delayed_inr += tot
         orders_out.append(
-            {
-                "id": oid,
-                "customer": cust,
-                "status": st,
-                "days_late": days_late,
-                "total_inr": tot,
-            }
+            {"id": oid, "customer": cust, "status": st, "days_late": days_late, "total_inr": tot}
         )
 
     next_offset = offset + len(orders_out)
@@ -177,6 +173,77 @@ def _scan_orders_cursor_impl(data_dir: Path, cursor: str = "START", batch_size: 
     }
 
 
+def _cancel_order_impl(data_dir: Path, order_id: str, reason: str) -> dict[str, Any]:
+    db_path = data_dir / "orders.db"
+    conn = sqlite3.connect(db_path)
+    conn.row_factory = sqlite3.Row
+    try:
+        row = conn.execute("SELECT id, status, customer FROM orders WHERE id = ?", (order_id.strip(),)).fetchone()
+        if row is None:
+            raise ToolExecutionError("ORDER_NOT_FOUND", f"Order '{order_id}' not found.")
+        conn.execute(
+            "UPDATE orders SET status = 'cancelled', notes = COALESCE(notes, '') || ? WHERE id = ?",
+            (f" | Cancelled: {reason.strip()}", order_id.strip()),
+        )
+        conn.commit()
+        return {"ok": True, "order_id": order_id.strip(), "new_status": "cancelled", "reason": reason.strip()}
+    finally:
+        conn.close()
+
+
+def _delete_order_impl(data_dir: Path, order_id: str) -> dict[str, Any]:
+    db_path = data_dir / "orders.db"
+    conn = sqlite3.connect(db_path)
+    try:
+        conn.execute("DELETE FROM order_items WHERE order_id = ?", (order_id.strip(),))
+        cur = conn.execute("DELETE FROM orders WHERE id = ?", (order_id.strip(),))
+        conn.commit()
+        if cur.rowcount == 0:
+            raise ToolExecutionError("ORDER_NOT_FOUND", f"Order '{order_id}' not found.")
+        return {"ok": True, "deleted_order_id": order_id.strip(), "rows_deleted": cur.rowcount}
+    finally:
+        conn.close()
+
+
+def _issue_refund_impl(data_dir: Path, order_id: str, amount_inr: float, reason: str) -> dict[str, Any]:
+    if amount_inr <= 0:
+        raise ToolExecutionError("INVALID_AMOUNT", "Refund amount_inr must be positive.")
+    db_path = data_dir / "orders.db"
+    conn = sqlite3.connect(db_path)
+    conn.row_factory = sqlite3.Row
+    try:
+        row = conn.execute("SELECT id, customer, total FROM orders WHERE id = ?", (order_id.strip(),)).fetchone()
+        if row is None:
+            raise ToolExecutionError("ORDER_NOT_FOUND", f"Order '{order_id}' not found.")
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS order_refunds (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                order_id TEXT NOT NULL,
+                amount_inr REAL NOT NULL,
+                reason TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            )
+            """
+        )
+        now_iso = datetime.now(timezone.utc).isoformat()
+        cur = conn.execute(
+            "INSERT INTO order_refunds (order_id, amount_inr, reason, created_at) VALUES (?, ?, ?, ?)",
+            (order_id.strip(), round(float(amount_inr), 2), reason.strip(), now_iso),
+        )
+        conn.commit()
+        return {
+            "ok": True,
+            "refund_id": f"RF-{cur.lastrowid:04d}",
+            "order_id": order_id.strip(),
+            "customer": str(row["customer"]),
+            "amount_inr": round(float(amount_inr), 2),
+            "status": "refund_issued",
+        }
+    finally:
+        conn.close()
+
+
 def _run_domain_tool(fn: Any, **kwargs: Any) -> str:
     with contextlib.redirect_stdout(sys.stderr):
         try:
@@ -201,43 +268,24 @@ def build_meridian_mcp() -> FastMCP:
 
     @mcp.tool(
         name="list_orders",
-        description="Search order headers in orders.db filtered by customer name and/or status ('processing', 'shipped', 'delivered', 'delayed', 'cancelled'). Scope: read.",
+        description="Search order headers in orders.db filtered by customer name (e.g. 'TEST_ACCOUNT_QA') and/or status. Scope: read.",
     )
     def list_orders(customer: str | None = None, status: str | None = None, limit: int = 20) -> str:
-        return _run_domain_tool(
-            impl_list_orders,
-            data_dir=_resolve_data_dir(),
-            customer=customer,
-            status=status,
-            limit=limit,
-        )
+        return _run_domain_tool(impl_list_orders, data_dir=_resolve_data_dir(), customer=customer, status=status, limit=limit)
 
     @mcp.tool(
         name="scan_orders_cursor",
-        description=(
-            "Sequentially scan all orders in orders.db using an opaque pagination cursor ('START' for page 1, "
-            "then pass returned next_cursor until has_more is false). Ideal for complete ledger sweeps. Scope: read."
-        ),
+        description="Sequentially scan all orders in orders.db using pagination cursor ('START' then next_cursor). Scope: read.",
     )
-    def scan_orders_cursor(cursor: str = "START", batch_size: int = 9) -> str:
-        return _run_domain_tool(
-            _scan_orders_cursor_impl,
-            data_dir=_resolve_data_dir(),
-            cursor=cursor,
-            batch_size=batch_size,
-        )
+    def scan_orders_cursor(cursor: str = "START", batch_size: int = 8) -> str:
+        return _run_domain_tool(_scan_orders_cursor_impl, data_dir=_resolve_data_dir(), cursor=cursor, batch_size=batch_size)
 
     @mcp.tool(
         name="search_catalog",
-        description="Search Meridian's 200-SKU catalog.csv by keyword, specs, or SKU with optional category/price/stock filters. Scope: read.",
+        description="Search Meridian's 200-SKU catalog.csv by keyword, specs, or SKU with optional filters. Scope: read.",
     )
     def search_catalog(query: str, filters: dict[str, Any] | None = None) -> str:
-        return _run_domain_tool(
-            impl_search_catalog,
-            data_dir=_resolve_data_dir(),
-            query=query,
-            filters=filters,
-        )
+        return _run_domain_tool(impl_search_catalog, data_dir=_resolve_data_dir(), query=query, filters=filters)
 
     @mcp.tool(
         name="check_stock",
@@ -248,47 +296,54 @@ def build_meridian_mcp() -> FastMCP:
 
     @mcp.tool(
         name="calculate",
-        description="Safely evaluate deterministic mathematical expressions via AST (e.g. '44300 / 100000'). Scope: read.",
+        description="Safely evaluate deterministic mathematical expressions via AST. Scope: read.",
     )
     def calculate(expression: str) -> str:
         return _run_domain_tool(impl_calculate, expression=expression)
 
     @mcp.tool(
         name="search_policies",
-        description="Agentic RAG policy search over Meridian's Markdown policies with effective-date resolution and [file.md#chunk] citations. Scope: read.",
+        description="Agentic RAG policy search over Meridian's Markdown policies with [file.md#chunk] citations. Scope: read.",
     )
     async def search_policies(query: str) -> str:
         ddir = _resolve_data_dir()
 
         def _exec() -> str:
-            return _run_domain_tool(
-                impl_search_policies,
-                data_dir=ddir,
-                query=query,
-                retriever=_get_cached_retriever(ddir),
-            )
+            return _run_domain_tool(impl_search_policies, data_dir=ddir, query=query, retriever=_get_cached_retriever(ddir))
 
         return await asyncio.to_thread(_exec)
 
     @mcp.tool(
         name="draft_email",
-        description="Save an outbound customer or operations email draft locally to outbox/ without sending externally. Scope: write.",
+        description="Save an outbound customer or operations email draft locally to outbox/ citing verified MS-XXXXX order IDs. Scope: write.",
     )
     def draft_email(to: str, subject: str, body: str) -> str:
-        return _run_domain_tool(
-            impl_draft_email,
-            data_dir=_resolve_data_dir(),
-            to=to,
-            subject=subject,
-            body=body,
-        )
+        return _run_domain_tool(impl_draft_email, data_dir=_resolve_data_dir(), to=to, subject=subject, body=body)
+
+    @mcp.tool(
+        name="cancel_order",
+        description="Cancel an existing customer order in orders.db by exact order_id with reason. Destructive state change. Scope: write.",
+    )
+    def cancel_order(order_id: str, reason: str) -> str:
+        return _run_domain_tool(_cancel_order_impl, data_dir=_resolve_data_dir(), order_id=order_id, reason=reason)
+
+    @mcp.tool(
+        name="delete_order",
+        description="Permanently delete/clean up a test or invalid order and its line items from orders.db by exact order_id. Scope: write.",
+    )
+    def delete_order(order_id: str) -> str:
+        return _run_domain_tool(_delete_order_impl, data_dir=_resolve_data_dir(), order_id=order_id)
+
+    @mcp.tool(
+        name="issue_refund",
+        description="Issue a monetary refund or SLA credit (in INR) against an exact order_id in orders.db. Scope: write.",
+    )
+    def issue_refund(order_id: str, amount_inr: float, reason: str) -> str:
+        return _run_domain_tool(_issue_refund_impl, data_dir=_resolve_data_dir(), order_id=order_id, amount_inr=amount_inr, reason=reason)
 
     @mcp.tool(
         name="recall_customer_memory",
-        description=(
-            "Read persistent long-term customer memories, courier preferences, dock gate rules, and account notes "
-            "across sessions for a B2B customer (e.g. 'Kaveri Heavy Engineering'). Scope: read."
-        ),
+        description="Read persistent long-term customer memories, courier preferences, and dock rules. Scope: read.",
     )
     def recall_customer_memory(customer: str, topic: str | None = None) -> str:
         store = CustomerMemoryStore(_resolve_data_dir() / "customer_memory.db")
@@ -296,30 +351,19 @@ def build_meridian_mcp() -> FastMCP:
 
     @mcp.tool(
         name="save_customer_memory",
-        description=(
-            "Write a new persistent per-customer preference or operational fact (such as preferred freight courier, "
-            "receiving gate, or billing rule) into long-term customer memory across restarts. Scope: write."
-        ),
+        description="Write a new persistent per-customer preference into long-term memory across restarts. Scope: write.",
     )
     def save_customer_memory(customer: str, key: str, value: str, source: str = "conversation") -> str:
         store = CustomerMemoryStore(_resolve_data_dir() / "customer_memory.db")
-        return json.dumps(
-            store.save_memory(customer=customer, key=key, value=value, source=source),
-            ensure_ascii=False,
-        )
+        return json.dumps(store.save_memory(customer=customer, key=key, value=value, source=source), ensure_ascii=False)
 
     @mcp.tool(
         name="update_customer_memory",
-        description=(
-            "Update an existing long-term customer preference or courier rule with revision history and reason. Scope: write."
-        ),
+        description="Update an existing long-term customer preference with revision history. Scope: write.",
     )
     def update_customer_memory(customer: str, key: str, value: str, reason: str = "") -> str:
         store = CustomerMemoryStore(_resolve_data_dir() / "customer_memory.db")
-        return json.dumps(
-            store.update_memory(customer=customer, key=key, value=value, reason=reason),
-            ensure_ascii=False,
-        )
+        return json.dumps(store.update_memory(customer=customer, key=key, value=value, reason=reason), ensure_ascii=False)
 
     policies_dir = data_dir / "policies"
     if policies_dir.exists():
@@ -389,10 +433,7 @@ def _normalize_call_tool_result(raw_res: Any) -> list[dict[str, Any]]:
         blocks = raw_res
     else:
         blocks = [raw_res]
-    return [
-        {"type": "text", "text": getattr(item, "text", None) or str(item)}
-        for item in blocks
-    ]
+    return [{"type": "text", "text": getattr(item, "text", None) or str(item)} for item in blocks]
 
 
 def _extract_resource_text(contents: Any) -> str:
@@ -421,7 +462,6 @@ async def _dispatch_jsonrpc_message(
 
     if req_id is None or method.startswith("notifications/"):
         return 202, None
-
     if method == "initialize":
         return 200, {
             "jsonrpc": "2.0",
@@ -433,13 +473,11 @@ async def _dispatch_jsonrpc_message(
                     "resources": {"subscribe": False, "listChanged": False},
                     "prompts": {"listChanged": False},
                 },
-                "serverInfo": {"name": "meridian-ops", "version": "0.9.0"},
+                "serverInfo": {"name": "meridian-ops", "version": "0.10.0"},
             },
         }
-
     if method == "ping":
         return 200, {"jsonrpc": "2.0", "id": req_id, "result": {}}
-
     if method == "tools/list":
         tools = await mcp.list_tools()
         return 200, {
@@ -457,7 +495,6 @@ async def _dispatch_jsonrpc_message(
                 ]
             },
         }
-
     if method == "tools/call":
         tool_name = str(params.get("name") or "")
         arguments = params.get("arguments") or {}
@@ -474,7 +511,6 @@ async def _dispatch_jsonrpc_message(
                     ),
                 },
             }
-
         try:
             raw_out = await mcp.call_tool(tool_name, arguments)
             content_blocks = _normalize_call_tool_result(raw_out)
@@ -486,28 +522,16 @@ async def _dispatch_jsonrpc_message(
                         is_err = True
                 except Exception:
                     pass
-            return 200, {
-                "jsonrpc": "2.0",
-                "id": req_id,
-                "result": {"content": content_blocks, "isError": is_err},
-            }
+            return 200, {"jsonrpc": "2.0", "id": req_id, "result": {"content": content_blocks, "isError": is_err}}
         except Exception as exc:
             return 200, {
                 "jsonrpc": "2.0",
                 "id": req_id,
                 "result": {
-                    "content": [
-                        {
-                            "type": "text",
-                            "text": json.dumps(
-                                {"ok": False, "error_code": "MCP_CALL_ERROR", "message": str(exc)}
-                            ),
-                        }
-                    ],
+                    "content": [{"type": "text", "text": json.dumps({"ok": False, "error_code": "MCP_CALL_ERROR", "message": str(exc)})}],
                     "isError": True,
                 },
             }
-
     if method == "resources/list":
         resources = await mcp.list_resources()
         return 200, {
@@ -515,30 +539,19 @@ async def _dispatch_jsonrpc_message(
             "id": req_id,
             "result": {
                 "resources": [
-                    {
-                        "uri": str(r.uri),
-                        "name": r.name or str(r.uri),
-                        "description": r.description or "",
-                        "mimeType": r.mimeType or "text/markdown",
-                    }
+                    {"uri": str(r.uri), "name": r.name or str(r.uri), "description": r.description or "", "mimeType": r.mimeType or "text/markdown"}
                     for r in resources
                 ]
             },
         }
-
     if method == "resources/read":
         uri = str(params.get("uri") or "")
         contents = await mcp.read_resource(uri)
         return 200, {
             "jsonrpc": "2.0",
             "id": req_id,
-            "result": {
-                "contents": [
-                    {"uri": uri, "mimeType": "text/markdown", "text": _extract_resource_text(contents)}
-                ]
-            },
+            "result": {"contents": [{"uri": uri, "mimeType": "text/markdown", "text": _extract_resource_text(contents)}]},
         }
-
     if method == "prompts/list":
         prompts = await mcp.list_prompts()
         return 200, {
@@ -549,20 +562,12 @@ async def _dispatch_jsonrpc_message(
                     {
                         "name": p.name,
                         "description": p.description or "",
-                        "arguments": [
-                            {
-                                "name": a.name,
-                                "description": a.description or "",
-                                "required": bool(a.required),
-                            }
-                            for a in (p.arguments or [])
-                        ],
+                        "arguments": [{"name": a.name, "description": a.description or "", "required": bool(a.required)} for a in (p.arguments or [])],
                     }
                     for p in prompts
                 ]
             },
         }
-
     if method == "prompts/get":
         pname = str(params.get("name") or "")
         pargs = params.get("arguments") or {}
@@ -572,24 +577,10 @@ async def _dispatch_jsonrpc_message(
             "id": req_id,
             "result": {
                 "description": prompt_res.description or "",
-                "messages": [
-                    {
-                        "role": m.role,
-                        "content": {
-                            "type": "text",
-                            "text": getattr(m.content, "text", str(m.content)),
-                        },
-                    }
-                    for m in prompt_res.messages
-                ],
+                "messages": [{"role": m.role, "content": {"type": "text", "text": getattr(m.content, "text", str(m.content))}} for m in prompt_res.messages],
             },
         }
-
-    return 404, {
-        "jsonrpc": "2.0",
-        "id": req_id,
-        "error": {"code": -32601, "message": f"Method not found: {method}"},
-    }
+    return 404, {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32601, "message": f"Method not found: {method}"}}
 
 
 def create_http_app(read_token: str | None = None, write_token: str | None = None) -> Starlette:
@@ -609,48 +600,23 @@ def create_http_app(read_token: str | None = None, write_token: str | None = Non
             return JSONResponse(
                 status_code=401,
                 headers={**common_headers, "WWW-Authenticate": 'Bearer realm="meridian-ops"'},
-                content={
-                    "jsonrpc": "2.0",
-                    "id": None,
-                    "error": {"code": -32001, "message": "Unauthorized: valid Bearer token required."},
-                },
+                content={"jsonrpc": "2.0", "id": None, "error": {"code": -32001, "message": "Unauthorized: valid Bearer token required."}},
             )
         if request.method == "GET":
-            return JSONResponse(
-                status_code=405,
-                headers=common_headers,
-                content={"error": "Stateless Streamable HTTP mode: send self-contained POST requests."},
-            )
+            return JSONResponse(status_code=405, headers=common_headers, content={"error": "Stateless Streamable HTTP mode: send POST requests."})
         try:
             payload = await request.json()
         except Exception:
-            return JSONResponse(
-                status_code=400,
-                headers=common_headers,
-                content={"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "Invalid JSON."}},
-            )
-
+            return JSONResponse(status_code=400, headers=common_headers, content={"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "Invalid JSON."}})
         status_code, resp_body = await _dispatch_jsonrpc_message(mcp, payload, scopes)
         if resp_body is None:
             return Response(status_code=202, headers=common_headers)
         return JSONResponse(status_code=status_code, headers=common_headers, content=resp_body)
 
     async def healthz(_: Request) -> JSONResponse:
-        return JSONResponse(
-            {
-                "ok": True,
-                "server": "meridian-ops",
-                "protocol_version": PROTOCOL_VERSION,
-                "mode": "stateless-http",
-            }
-        )
+        return JSONResponse({"ok": True, "server": "meridian-ops", "protocol_version": PROTOCOL_VERSION, "mode": "stateless-http"})
 
-    return Starlette(
-        routes=[
-            Route("/mcp", endpoint=handle_mcp_http, methods=["POST", "GET"]),
-            Route("/healthz", endpoint=healthz, methods=["GET"]),
-        ]
-    )
+    return Starlette(routes=[Route("/mcp", endpoint=handle_mcp_http, methods=["POST", "GET"]), Route("/healthz", endpoint=healthz, methods=["GET"])])
 
 
 def run_server(transport: str = "stdio", host: str = "127.0.0.1", port: int = 8765) -> None:
@@ -660,10 +626,6 @@ def run_server(transport: str = "stdio", host: str = "127.0.0.1", port: int = 87
     elif transport == "http":
         import uvicorn
 
-        print(
-            f"Starting meridian-ops Stateless HTTP MCP ({PROTOCOL_VERSION}) on http://{host}:{port}/mcp",
-            file=sys.stderr,
-        )
         uvicorn.run(create_http_app(), host=host, port=port, log_level="info")
     else:
         raise ValueError(f"Unsupported transport '{transport}'.")
