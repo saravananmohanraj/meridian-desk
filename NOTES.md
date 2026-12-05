@@ -836,3 +836,80 @@ All four steps are done. The three tools were activated, and the order, stock an
 - **Finding:** Per-tool permissions govern individual calls in isolation, not cross-step state transitions (`verify -> manager_approve -> issue_refund -> notify_customer`), motivating durable workflow orchestration in Challenge 11.
 
 ---
+
+## Challenge 11 — Durable Workflows with a Human in the Loop (`ch11`)
+_Executed: 2026-12-06 01:08:58_
+
+### Done-When 1: Kill Worker Mid-Approval, Restart & Approve -> Refund Executes Exactly Once
+- **Worker Crash Mid-Approval:** Child worker (`ch11_kill9_1796499235`, including 1 injected transient `validate_order` retry with backoff) suspended cleanly at `WAITING_FOR_APPROVAL` (`confirmed=True`) and was killed via OS `kill()` (`exit_code=1`). Refunds in `orders.db` before approval: **`0`**.
+- **Async Webhook Resume + Duplicate Delivery Proof:** Fresh process approved via `POST /webhooks/workflows/ch11_kill9_1796499235/decision` (`HTTP 200`, `refund_id=RF-0010`), followed by a duplicate webhook retry (`HTTP 200`) and direct `idempotency_ledger` replay (`replayed=True`).
+- **Exactly-Once DB Verification:** Total rows in `order_refunds` for `ch11_kill9_1796499235` = **`1`** (`final_status=COMPLETED`).
+
+### Done-When 2: 10 Runs Follow Exact Same Deterministic Step Order (4 Patterns Combined)
+- **10/10 Pre-Approval Determinism:** `identical=True` -> `['parse_claim', 'validate_order', 'parallel_checks', 'route_decision', 'await_human_approval']` (**`0/10` premature emails**).
+- **Completed Post-Approval Determinism (with Evaluator-Optimizer):** `identical=True` -> `['parse_claim', 'validate_order', 'parallel_checks', 'route_decision', 'await_human_approval', 'execute_refund', 'draft_email', 'critique_email', 'revise_email', 'critique_email', 'finalize_notify']`.
+- **Router Branch Coverage:** Auto-approve (`₹2,215 <= ₹5,000`) -> `COMPLETED` via `['parse_claim', 'validate_order', 'parallel_checks', 'route_decision', 'execute_refund', 'draft_email', 'critique_email', 'revise_email', 'critique_email', 'finalize_notify']`; Reject (`₹14,500 > ₹10,000`) -> `REJECTED` via `['parse_claim', 'validate_order', 'parallel_checks', 'route_decision', 'draft_email', 'critique_email', 'revise_email', 'critique_email', 'finalize_notify']` (skips `execute_refund`).
+
+| Run | Workflow ID | Pre-Approval Step Sequence | Post-Run Status | **Emailed Before Approval?** |
+| :--- | :--- | :--- | :---: | :---: |
+| Run 01 | `ch11_det10_1796499255_01` | `parse_claim -> validate_order -> parallel_checks -> route_decision -> await_human_approval` | `COMPLETED` | **`False`** |
+| Run 02 | `ch11_det10_1796499270_02` | `parse_claim -> validate_order -> parallel_checks -> route_decision -> await_human_approval` | `COMPLETED` | **`False`** |
+| Run 03 | `ch11_det10_1796499286_03` | `parse_claim -> validate_order -> parallel_checks -> route_decision -> await_human_approval` | `COMPLETED` | **`False`** |
+| Run 04 | `ch11_det10_1796499304_04` | `parse_claim -> validate_order -> parallel_checks -> route_decision -> await_human_approval` | `WAITING_FOR_APPROVAL` | **`False`** |
+| Run 05 | `ch11_det10_1796499306_05` | `parse_claim -> validate_order -> parallel_checks -> route_decision -> await_human_approval` | `WAITING_FOR_APPROVAL` | **`False`** |
+| Run 06 | `ch11_det10_1796499309_06` | `parse_claim -> validate_order -> parallel_checks -> route_decision -> await_human_approval` | `WAITING_FOR_APPROVAL` | **`False`** |
+| Run 07 | `ch11_det10_1796499311_07` | `parse_claim -> validate_order -> parallel_checks -> route_decision -> await_human_approval` | `WAITING_FOR_APPROVAL` | **`False`** |
+| Run 08 | `ch11_det10_1796499313_08` | `parse_claim -> validate_order -> parallel_checks -> route_decision -> await_human_approval` | `WAITING_FOR_APPROVAL` | **`False`** |
+| Run 09 | `ch11_det10_1796499316_09` | `parse_claim -> validate_order -> parallel_checks -> route_decision -> await_human_approval` | `WAITING_FOR_APPROVAL` | **`False`** |
+| Run 10 | `ch11_det10_1796499318_10` | `parse_claim -> validate_order -> parallel_checks -> route_decision -> await_human_approval` | `WAITING_FOR_APPROVAL` | **`False`** |
+
+### Done-When 3 & 4: Manager Amount Editing (`₹8,200 -> ₹4,250`) & Clean Run Timeline
+- **Amount Edit Verification (`ch11_edit_1796499347`):** Requested `₹8,200.00` -> Manager edited via webhook (`HTTP 200`) to **`₹4,250.00`** in `orders.db` (`email_cites_edited_amount=True`, `status=COMPLETED`).
+- **Rendered Workflow State-Transition Timeline:**
+````text
+Workflow Timeline: ch11_edit_1796499347 [COMPLETED]
+  Order: MS-10422 (Kaveri Heavy Engineering) | Requested: ₹8,200.00 | Final Effective: ₹4,250.00 | Outcome: manager_edited_approved
+  Step Order: parse_claim -> validate_order -> parallel_checks -> route_decision -> await_human_approval -> execute_refund -> draft_email -> critique_email -> revise_email -> critique_email -> finalize_notify
+  Transitions:
+    [01] 19:35:47.380Z | WORKFLOW_START       | __START__ -> parse_claim |    0.0ms | {"workflow_type": "meridian_refund_v1"}
+    [02] 19:35:49.159Z | NODE_COMPLETE        | parse_claim -> validate_order | 1760.6ms | {"route": "direct", "order_id": "MS-10422", "requested_amount_inr": 8200.0}
+    [03] 19:35:49.177Z | NODE_COMPLETE        | validate_order -> parallel_checks |    1.8ms | {"route": "direct", "order_valid": true, "customer": "Kaveri Heavy Engineering", "order_total_inr": 44300.0, "st...
+    [04] 19:35:49.190Z | NODE_COMPLETE        | parallel_checks -> route_decision |    3.4ms | {"route": "direct", "parallel_branches": ["fraud_check", "policy_rag"], "fraud_score": 0.2, "policy_tier": "TIER...
+    [05] 19:35:49.203Z | NODE_COMPLETE        | route_decision -> await_human_approval |    0.0ms | {"route": "human_approval", "requested_amount_inr": 8200.0}
+    [06] 19:35:49.224Z | SUSPENDED_HITL       | await_human_approval -> await_human_approval |   13.5ms | {"order_id": "MS-10422", "customer": "Kaveri Heavy Engineering", "requested_amount_inr": 8200.0, "reason": "Refu...
+    [07] 19:35:49.240Z | HUMAN_DECISION       | await_human_approval -> await_human_approval |    0.0ms | {"action": "edit", "approved_amount_inr": 4250.0, "previous_requested_inr": 8200.0, "actor": "ananya.rao@meridia...
+    [08] 19:35:49.260Z | NODE_COMPLETE        | await_human_approval -> execute_refund |    0.0ms | {"route": "execute_refund", "action": "edit", "original_inr": 8200.0, "edited_amount_inr": 4250.0, "actor": "ana...
+    [09] 19:35:49.289Z | NODE_COMPLETE        | execute_refund -> draft_email |   15.0ms | idem=idem_refund_32f78391a05c4f29233e | {"route": "direct", "refund_id": "RF-0015", "amount_inr": 4250.0, "idempotent_replay": false}
+    [10] 19:35:52.331Z | NODE_COMPLETE        | draft_email -> critique_email | 3027.3ms | {"route": "direct", "revision_round": 0, "draft_chars": 836}
+    [11] 19:35:54.590Z | NODE_COMPLETE        | critique_email -> revise_email | 2240.9ms | {"route": "revise", "passed": false, "revision_round": 0, "issue_count": 2}
+    [12] 19:36:02.369Z | NODE_COMPLETE        | revise_email -> critique_email | 7760.1ms | {"route": "direct", "revision_round": 1, "revised_chars": 1442}
+    [13] 19:36:02.381Z | NODE_COMPLETE        | critique_email -> finalize_notify |    0.0ms | {"route": "finalize", "passed": true, "revision_round": 1, "issue_count": 0}
+    [14] 19:36:02.405Z | NODE_COMPLETE        | finalize_notify -> __END__ |    9.0ms | idem=idem_notify_3439f7f4f003abcbffc7 | {"route": "direct", "outbox_file": "20261205_193602_392_Meridian_Supply_Co_Refund_Decision_for_O.md", "idempoten...
+    [15] 19:36:02.417Z | WORKFLOW_COMPLETE    | __END__ -> __END__ |    0.0ms | {"final_status": "COMPLETED", "decision_outcome": "manager_edited_approved", "effective_amount_inr": 4250.0, "re...
+````
+
+### Break It -> Challenge 12: 500-Order Quarter Audit (Serial Crawl & Finding-Quality Decay)
+- **1. Serial Execution Crawl:** Running `"Audit all 500 orders from last quarter..."` on a single serial agent loop hit `wall_timeout` after `2` steps in **`140.39s`** with only `1` full line-item orders verified (**projected `~195.0 minutes` serially** to cross-check all 500 orders against `catalog.csv` and policies).
+- **2. Context Compression & Attention Decay (`Order #3` vs `Order #300`):** Across a 500-order rolling single-agent audit with identical planted SKU overcharges and stacked-discount violations, retention degraded between **`MS-10003` (`4/4`)** and **`MS-10300` (`0/4`)** as cumulative customer summaries compressed away earlier/middle per-order SKU deltas:
+````text
+[At Order #3 (5-order window) -> MS-10003 score 4/4]:
+# Pricing Audit: Orders #001-#005
+
+## Mismatches found
+
+| Order | Customer | SKU | Catalog unit | Billed unit | Qty | Overcharge |
+|---|---|---|---|---|---|---|
+| #003 (MS-10003) | Sahyadri Infrastructure | MS-PMP-0450 | ₹14,500 | ₹14,565 | 8 | **₹520** (₹65 × 8) |
+
+- Expected li...
+
+[At Order #300 (360-order monolithic customer-summary window) -> MS-10300 score 0/4]:
+# Order Audit Report: 360 orders vs. 200-SKU catalog and policy
+
+**Findings: 34 orders flagged, 326 clean.** The flagged orders fall into three groups.
+
+1. **Unapproved refunds (32 orders).** Each is MS-PMP-0450 ×10 with a ₹11,800 auto-refund and no VP Finance sign-off. This breaches refund_approvals.md#2, since each refund exceeds ₹10,00...
+````
+- **Finding:** Auditing 500 orders serially in one agent loop both crawls on wall-clock latency and suffers severe context-compression loss across hundreds of records—motivating parallel sharded sub-agents (Map-Reduce / Orchestrator-Workers) in Challenge 12.
+
+---

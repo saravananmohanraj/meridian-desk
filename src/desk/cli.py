@@ -40,6 +40,8 @@ from desk.rag.retriever import (
     answer_with_naive_rag,
 )
 from desk.tools.runner import ToolRegistry, run_single_tool_turn
+from desk.workflows.refund_graph import RefundWorkflowRunner
+from desk.workflows.webhook import create_workflow_webhook_app
 
 
 def _configure_windows_utf8() -> None:
@@ -50,10 +52,17 @@ def _configure_windows_utf8() -> None:
 
 app = typer.Typer(
     name="desk",
-    help="Desk — Meridian Supply Co. Governed Customer-Operations Agent",
+    help="Desk — Meridian Supply Co. Governed Agent & Durable Workflow CLI",
     add_completion=False,
     no_args_is_help=True,
 )
+
+workflow_app = typer.Typer(
+    name="workflow",
+    help="Challenge 11 — Start, inspect, and approve/reject/edit durable HITL refund workflows.",
+    no_args_is_help=True,
+)
+app.add_typer(workflow_app, name="workflow")
 
 
 @app.callback()
@@ -80,7 +89,7 @@ def _resolve_tool_backend(
 def _print_agent_trace(result: AgentRunResult, backend_label: str = "MCP") -> None:
     console = Console()
     title = (
-        f"Challenge 10 — Governed Harness Trace [{backend_label}] "
+        f"Governed Harness Trace [{backend_label}] "
         f"(run_id={result.run_id} | status={result.stopped_by} | steps={len(result.steps)} | "
         f"verify_repairs={result.verification_repairs})"
     )
@@ -125,6 +134,136 @@ def _print_agent_trace(result: AgentRunResult, backend_label: str = "MCP") -> No
         typer.secho(f"[Verified Outbox Drafts ({len(result.outbox_files)})]: {', '.join(result.outbox_files)}", fg=typer.colors.GREEN)
 
 
+# ---------------------------------------------------------------------------
+# Challenge 11: `desk workflow` Subcommands
+# ---------------------------------------------------------------------------
+@workflow_app.command("start")
+def workflow_start_command(
+    claim: Annotated[str, typer.Argument(help="Refund request text (order ID, amount in INR, reason, email).")],
+    workflow_id: Annotated[str | None, typer.Option("--workflow-id", help="Optional explicit workflow_id.")] = None,
+    db_path: Annotated[str | None, typer.Option("--db-path", help="Custom SQLite path for workflows.db.")] = None,
+) -> None:
+    """Start a durable refund state-graph workflow (suspends non-blockingly if human approval is needed)."""
+    cfg = DeskConfig.from_env()
+    runner = RefundWorkflowRunner(
+        cfg=cfg,
+        workflows_db_path=Path(db_path) if db_path else None,
+    )
+    snap = runner.start_refund(raw_request=claim, workflow_id=workflow_id)
+    typer.echo(runner.engine.format_timeline(snap.workflow_id))
+    if snap.status == "WAITING_FOR_APPROVAL":
+        typer.secho(
+            f"\n[SUSPENDED FOR HUMAN APPROVAL] Workflow '{snap.workflow_id}' persisted to disk and worker exited cleanly.\n"
+            f"Resume via CLI: desk workflow decide {snap.workflow_id} --action approve\n"
+            f"Or edit amount: desk workflow decide {snap.workflow_id} --action edit --amount 4500 --note \"Adjusted\"",
+            fg=typer.colors.YELLOW,
+        )
+    else:
+        typer.secho(
+            f"\n[WORKFLOW {snap.status}] Outcome={snap.state.get('decision_outcome')} | "
+            f"RefundID={snap.state.get('refund_id', 'N/A')} | Outbox={snap.state.get('outbox_file', 'N/A')}",
+            fg=typer.colors.GREEN,
+        )
+
+
+@workflow_app.command("decide")
+def workflow_decide_command(
+    workflow_id: Annotated[str, typer.Argument(help="Suspended workflow_id to resume.")],
+    action: Annotated[str, typer.Option("--action", "-a", help="Decision: approve | reject | edit.")],
+    amount: Annotated[float | None, typer.Option("--amount", help="Edited refund amount in INR (when --action edit).")] = None,
+    actor: Annotated[str, typer.Option("--actor", help="Approving manager identity.")] = "ops.manager@meridian.in",
+    note: Annotated[str, typer.Option("--note", help="Approval/rejection/edit note.")] = "",
+    db_path: Annotated[str | None, typer.Option("--db-path")] = None,
+) -> None:
+    """Resume a suspended HITL refund workflow with approve, reject, or edit amount."""
+    cfg = DeskConfig.from_env()
+    runner = RefundWorkflowRunner(
+        cfg=cfg,
+        workflows_db_path=Path(db_path) if db_path else None,
+    )
+    snap = runner.decide(
+        workflow_id=workflow_id,
+        action=action.strip().lower(),  # type: ignore[arg-type]
+        edited_amount_inr=amount,
+        actor=actor,
+        note=note,
+    )
+    typer.echo(runner.engine.format_timeline(snap.workflow_id))
+    typer.secho(
+        f"\n[RESUMED -> {snap.status}] Effective=₹{float(snap.state.get('effective_amount_inr', 0.0)):,.2f} | "
+        f"RefundID={snap.state.get('refund_id', 'N/A')} | Outbox={snap.state.get('outbox_file', 'N/A')}",
+        fg=typer.colors.GREEN,
+    )
+
+
+@workflow_app.command("timeline")
+def workflow_timeline_command(
+    workflow_id: Annotated[str, typer.Argument(help="Workflow ID to inspect.")],
+    db_path: Annotated[str | None, typer.Option("--db-path")] = None,
+) -> None:
+    """Print the full state-transition timeline and idempotency audit for any workflow run."""
+    cfg = DeskConfig.from_env()
+    runner = RefundWorkflowRunner(
+        cfg=cfg,
+        workflows_db_path=Path(db_path) if db_path else None,
+    )
+    typer.echo(runner.engine.format_timeline(workflow_id))
+
+
+@workflow_app.command("list")
+def workflow_list_command(
+    limit: Annotated[int, typer.Option("--limit")] = 15,
+    db_path: Annotated[str | None, typer.Option("--db-path")] = None,
+) -> None:
+    """List recent durable workflow runs and pending HITL approvals."""
+    cfg = DeskConfig.from_env()
+    runner = RefundWorkflowRunner(
+        cfg=cfg,
+        workflows_db_path=Path(db_path) if db_path else None,
+    )
+    rows = runner.engine.list_runs(limit=limit)
+    console = Console()
+    table = Table(title="Durable Refund Workflows (workflows.db)")
+    table.add_column("Workflow ID", style="bold yellow")
+    table.add_column("Status", style="cyan")
+    table.add_column("Order", justify="center")
+    table.add_column("Customer")
+    table.add_column("Req INR", justify="right")
+    table.add_column("Final INR", justify="right", style="green")
+    table.add_column("HITL", justify="center")
+    table.add_column("Updated UTC")
+    for r in rows:
+        table.add_row(
+            r["workflow_id"],
+            r["status"],
+            str(r["order_id"]),
+            str(r["customer"]),
+            f"₹{float(r['requested_inr']):,.2f}",
+            f"₹{float(r['effective_inr']):,.2f}",
+            str(r["approval_status"]),
+            str(r["updated_at"]),
+        )
+    console.print(table)
+
+
+@workflow_app.command("serve-webhook")
+def workflow_serve_webhook_command(
+    host: Annotated[str, typer.Option("--host")] = "127.0.0.1",
+    port: Annotated[int, typer.Option("--port")] = 8770,
+) -> None:
+    """Start the HTTP webhook server for async HITL workflow decisions."""
+    import uvicorn
+
+    typer.secho(
+        f"Starting Meridian Workflow Webhook Server on http://{host}:{port}/webhooks/workflows/<id>/decision",
+        fg=typer.colors.GREEN,
+    )
+    uvicorn.run(create_workflow_webhook_app(), host=host, port=port, log_level="info")
+
+
+# ---------------------------------------------------------------------------
+# Challenge 1–10 Commands Preserved
+# ---------------------------------------------------------------------------
 @app.command("skills")
 def skills_command(
     skills_dir: Annotated[str, typer.Option("--skills-dir")] = "skills",
@@ -145,7 +284,7 @@ def skills_command(
 @app.command("resume")
 def resume_command(
     run_id: Annotated[str, typer.Argument(help="Run ID to resume from data/output/sessions/<run_id>.jsonl.")],
-    mode: Annotated[str | None, typer.Option("--mode", help="Override permission mode (read-only, ask-on-write, auto).")] = None,
+    mode: Annotated[str | None, typer.Option("--mode")] = None,
     mcp_config: Annotated[str | None, typer.Option("--mcp-config")] = None,
     non_interactive: Annotated[bool, typer.Option("--non-interactive")] = False,
     debug: Annotated[bool, typer.Option("--debug/--no-debug")] = True,
@@ -154,10 +293,7 @@ def resume_command(
     cfg = DeskConfig.from_env()
     sessions_dir = cfg.data_dir / "output" / "sessions"
     ckpt = SessionJournal.load_checkpoint(sessions_dir, run_id)
-    typer.secho(
-        f"Resuming '{ckpt.run_id}' from committed step {ckpt.last_step} (question: {ckpt.question[:75]}...)",
-        fg=typer.colors.YELLOW,
-    )
+    typer.secho(f"Resuming '{ckpt.run_id}' from committed step {ckpt.last_step}...", fg=typer.colors.YELLOW)
 
     backend: Any = None
     try:
@@ -255,9 +391,9 @@ def ingest_command(
 @app.command("ask")
 def ask_command(
     question: Annotated[str, typer.Argument(help="Task or question to send to Desk.")],
-    mode: Annotated[str, typer.Option("--mode", help="Permission mode: read-only | ask-on-write | auto.")] = "ask-on-write",
-    run_id: Annotated[str | None, typer.Option("--run-id", help="Explicit session run_id for JSONL journaling.")] = None,
-    non_interactive: Annotated[bool, typer.Option("--non-interactive", help="Halt at ask gates without waiting on stdin.")] = False,
+    mode: Annotated[str, typer.Option("--mode")] = "ask-on-write",
+    run_id: Annotated[str | None, typer.Option("--run-id")] = None,
+    non_interactive: Annotated[bool, typer.Option("--non-interactive")] = False,
     provider: Annotated[str | None, typer.Option("--provider", "-p")] = None,
     model: Annotated[str | None, typer.Option("--model", "-m")] = None,
     timeout: Annotated[float | None, typer.Option("--timeout")] = None,
@@ -336,12 +472,17 @@ def chat_command(
     model: Annotated[str | None, typer.Option("--model", "-m")] = None,
     mcp_config: Annotated[str | None, typer.Option("--mcp-config")] = None,
 ) -> None:
-    """Start an interactive conversation with Desk."""
+    """Start an interactive conversation with Desk (includes /workflows and /decide HITL resume)."""
     cfg = DeskConfig.from_env(provider_override=provider, model_override=model)
     client = DeskLLMClient(config=cfg)
+    wf_runner = RefundWorkflowRunner(cfg=cfg, client=client)
     backend, mode_label = _resolve_tool_backend(cfg, mcp_config, False)
     session = ChatSession(client=client, sessions_dir=cfg.data_dir / "sessions", max_history_tokens=cfg.max_history_tokens, tool_registry=backend)
-    typer.secho(f"Desk Chat Online [{cfg.provider}:{cfg.model}] | {mode_label}", fg=typer.colors.GREEN)
+    typer.secho(
+        f"Desk Chat Online [{cfg.provider}:{cfg.model}] | {mode_label}\n"
+        "Commands: /workflows | /decide <wf_id> <approve|reject|edit> [amount] | /quit",
+        fg=typer.colors.GREEN,
+    )
     try:
         while True:
             try:
@@ -350,12 +491,27 @@ def chat_command(
                 break
             if not raw_input or raw_input in {"/quit", "/exit"}:
                 break
+            if raw_input == "/workflows":
+                for row in wf_runner.engine.list_runs(limit=10):
+                    typer.echo(f"  {row['workflow_id']} | {row['status']} | {row['order_id']} | req=₹{row['requested_inr']}")
+                continue
+            if raw_input.startswith("/decide "):
+                parts = raw_input.split(maxsplit=4)
+                if len(parts) < 3:
+                    typer.secho("Usage: /decide <workflow_id> <approve|reject|edit> [amount] [note]", fg=typer.colors.RED)
+                    continue
+                wf_id, act = parts[1], parts[2]
+                amt = float(parts[3]) if (len(parts) >= 4 and act == "edit") else None
+                note_s = parts[4] if len(parts) >= 5 else ""
+                snap = wf_runner.decide(workflow_id=wf_id, action=act, edited_amount_inr=amt, note=note_s)  # type: ignore[arg-type]
+                typer.secho(wf_runner.engine.format_timeline(snap.workflow_id), fg=typer.colors.YELLOW)
+                continue
             turn_result = session.send_turn(user_input=raw_input, on_token=lambda p: print(p, end="", flush=True))
             print()
             typer.secho(turn_result.format_turn_stats(), fg=typer.colors.CYAN)
     finally:
-        if isinstance(backend, MCPToolRouter):
-            backend.close()
+        if isinstance(tool_backend := backend, MCPToolRouter):
+            tool_backend.close()
 
 
 @app.command("eval-rag")
