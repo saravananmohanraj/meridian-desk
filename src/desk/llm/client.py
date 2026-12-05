@@ -1,4 +1,4 @@
-from __future__ import annotations
+﻿from __future__ import annotations
 
 import copy
 import json
@@ -63,15 +63,38 @@ def estimate_token_count(text: str) -> int:
         return max(1, len(text) // 4)
 
 
+def compute_cached_cost_usd(
+    model: str,
+    uncached_in_tokens: int,
+    cache_write_tokens: int,
+    cache_read_tokens: int,
+    output_tokens: int,
+    provider: str = "bedrock",
+) -> tuple[float, float]:
+    """Return (actual_cached_cost_usd, uncached_baseline_cost_usd)."""
+    total_in = uncached_in_tokens + cache_write_tokens + cache_read_tokens
+    baseline = estimate_cost_usd(model, total_in, output_tokens)
+    if cache_write_tokens == 0 and cache_read_tokens == 0:
+        return baseline, baseline
+
+    in_rate = estimate_cost_usd(model, 1_000_000, 0) / 1_000_000.0
+    out_cost = estimate_cost_usd(model, 0, output_tokens)
+    if provider == "bedrock":
+        # Anthropic Bedrock: cache write = 1.25x base input, cache read = 0.10x base input (90% savings)
+        in_cost = in_rate * (uncached_in_tokens + 1.25 * cache_write_tokens + 0.10 * cache_read_tokens)
+    else:
+        # Azure OpenAI: cached prompt tokens = 0.50x base input
+        in_cost = in_rate * (uncached_in_tokens + 0.50 * cache_read_tokens)
+    return round(in_cost + out_cost, 8), baseline
+
+
 def to_strict_json_schema(raw_schema: dict[str, Any]) -> dict[str, Any]:
-    """Normalize a Pydantic JSON Schema so Bedrock and Azure strict json_schema both accept it."""
     schema = copy.deepcopy(raw_schema)
 
     def _transform(node: Any) -> Any:
         if isinstance(node, dict):
             if "$ref" in node:
                 return {"$ref": node["$ref"]}
-
             cleaned = {k: _transform(v) for k, v in node.items() if k not in STRIP_SCHEMA_KEYS}
             if cleaned.get("type") == "object" or "properties" in cleaned:
                 props = cleaned.get("properties", {})
@@ -105,10 +128,18 @@ class LLMResponse:
     model: str
     provider: str
     tool_calls: list[dict[str, Any]] = field(default_factory=list)
+    cache_read_tokens: int = 0
+    cache_write_tokens: int = 0
+    uncached_baseline_cost_usd: float = 0.0
 
     def format_footer(self) -> str:
+        cache_tag = (
+            f" | cache(r={self.cache_read_tokens},w={self.cache_write_tokens})"
+            if (self.cache_read_tokens or self.cache_write_tokens)
+            else ""
+        )
         return (
-            f"--- Usage: in={self.input_tokens} tok | out={self.output_tokens} tok | "
+            f"--- Usage: in={self.input_tokens} tok{cache_tag} | out={self.output_tokens} tok | "
             f"latency={self.latency_ms:.0f}ms ({self.latency_ms / 1000:.2f}s) | "
             f"est_cost=${self.cost_usd:.6f} | model={self.provider}:{self.model} ---"
         )
@@ -118,7 +149,7 @@ class DeskLLMClient:
     def __init__(
         self,
         config: DeskConfig,
-        max_attempts: int = 3,
+        max_attempts: int = 4,
         base_backoff_seconds: float = 1.0,
     ) -> None:
         self.config = config
@@ -133,9 +164,8 @@ class DeskLLMClient:
         temperature: float = 0.2,
         simulate_failure: str | None = None,
     ) -> LLMResponse:
-        messages = [{"role": "user", "content": question}]
         return self.generate(
-            messages=messages,
+            messages=[{"role": "user", "content": question}],
             system_prompt=system_prompt,
             max_tokens=max_tokens,
             temperature=temperature,
@@ -149,6 +179,7 @@ class DeskLLMClient:
         max_tokens: int = 1024,
         temperature: float = 0.2,
         simulate_failure: str | None = None,
+        enable_prompt_cache: bool = False,
     ) -> LLMResponse:
         self._validate_credentials()
         last_error_msg = "Unknown LLM error"
@@ -162,14 +193,15 @@ class DeskLLMClient:
                     raise SimulatedTransientError("Request timed out waiting for upstream model (simulated)")
 
                 if self.config.provider == "bedrock":
-                    text, in_tok, out_tok = self._call_bedrock(
+                    text, uncached_in, out_tok, c_write, c_read = self._call_bedrock(
                         messages=messages,
                         system_prompt=system_prompt,
                         max_tokens=max_tokens,
                         temperature=temperature,
+                        enable_prompt_cache=enable_prompt_cache,
                     )
                 else:
-                    text, in_tok, out_tok = self._call_azure(
+                    text, uncached_in, out_tok, c_write, c_read = self._call_azure(
                         messages=messages,
                         system_prompt=system_prompt,
                         max_tokens=max_tokens,
@@ -177,17 +209,22 @@ class DeskLLMClient:
                     )
 
                 latency_ms = (time.perf_counter() - t0) * 1000.0
-                cost_usd = estimate_cost_usd(self.config.model, in_tok, out_tok)
+                total_in = uncached_in + c_write + c_read
+                cost_usd, baseline_usd = compute_cached_cost_usd(
+                    self.config.model, uncached_in, c_write, c_read, out_tok, self.config.provider
+                )
                 return LLMResponse(
                     text=text,
-                    input_tokens=in_tok,
+                    input_tokens=total_in,
                     output_tokens=out_tok,
                     latency_ms=latency_ms,
                     cost_usd=cost_usd,
                     model=self.config.model,
                     provider=self.config.provider,
+                    cache_read_tokens=c_read,
+                    cache_write_tokens=c_write,
+                    uncached_baseline_cost_usd=baseline_usd,
                 )
-
             except Exception as exc:
                 last_error_msg = self._handle_retry_or_raise(exc, attempt)
 
@@ -205,8 +242,8 @@ class DeskLLMClient:
         temperature: float = 0.0,
         simulate_failure: str | None = None,
         allow_tool_calls: bool = True,
+        enable_prompt_cache: bool = False,
     ) -> LLMResponse:
-        """Invoke raw provider function-calling API and return text plus any requested tool_calls."""
         self._validate_credentials()
         last_error_msg = "Unknown tool-calling LLM error"
         effective_sys = (
@@ -229,15 +266,16 @@ class DeskLLMClient:
                     raise SimulatedTransientError("Request timed out waiting for upstream model (simulated)")
 
                 if self.config.provider == "bedrock":
-                    text, tool_calls, in_tok, out_tok = self._call_bedrock_with_tools(
+                    text, tool_calls, uncached_in, out_tok, c_write, c_read = self._call_bedrock_with_tools(
                         messages=messages,
                         tools=tools,
                         system_prompt=effective_sys,
                         max_tokens=max_tokens,
                         temperature=temperature,
+                        enable_prompt_cache=enable_prompt_cache and allow_tool_calls,
                     )
                 else:
-                    text, tool_calls, in_tok, out_tok = self._call_azure_with_tools(
+                    text, tool_calls, uncached_in, out_tok, c_write, c_read = self._call_azure_with_tools(
                         messages=messages,
                         tools=tools,
                         system_prompt=effective_sys,
@@ -249,18 +287,23 @@ class DeskLLMClient:
                     tool_calls = []
 
                 latency_ms = (time.perf_counter() - t0) * 1000.0
-                cost_usd = estimate_cost_usd(self.config.model, in_tok, out_tok)
+                total_in = uncached_in + c_write + c_read
+                cost_usd, baseline_usd = compute_cached_cost_usd(
+                    self.config.model, uncached_in, c_write, c_read, out_tok, self.config.provider
+                )
                 return LLMResponse(
                     text=text,
-                    input_tokens=in_tok,
+                    input_tokens=total_in,
                     output_tokens=out_tok,
                     latency_ms=latency_ms,
                     cost_usd=cost_usd,
                     model=self.config.model,
                     provider=self.config.provider,
                     tool_calls=tool_calls,
+                    cache_read_tokens=c_read,
+                    cache_write_tokens=c_write,
+                    uncached_baseline_cost_usd=baseline_usd,
                 )
-
             except Exception as exc:
                 last_error_msg = self._handle_retry_or_raise(exc, attempt)
 
@@ -278,7 +321,6 @@ class DeskLLMClient:
         max_tokens: int = 1024,
         temperature: float = 0.0,
     ) -> LLMResponse:
-        """Invoke provider-native structured output / schema enforcement mode."""
         self._validate_credentials()
         strict_schema = to_strict_json_schema(json_schema)
         last_error_msg = "Unknown structured output error"
@@ -303,7 +345,6 @@ class DeskLLMClient:
                         system_prompt=system_prompt,
                         max_tokens=max_tokens,
                     )
-
                 latency_ms = (time.perf_counter() - t0) * 1000.0
                 cost_usd = estimate_cost_usd(self.config.model, in_tok, out_tok)
                 return LLMResponse(
@@ -314,8 +355,8 @@ class DeskLLMClient:
                     cost_usd=cost_usd,
                     model=self.config.model,
                     provider=self.config.provider,
+                    uncached_baseline_cost_usd=cost_usd,
                 )
-
             except Exception as exc:
                 last_error_msg = self._handle_retry_or_raise(exc, attempt)
 
@@ -359,7 +400,6 @@ class DeskLLMClient:
                         max_tokens=max_tokens,
                         on_token=on_token,
                     )
-
                 latency_ms = (time.perf_counter() - t0) * 1000.0
                 cost_usd = estimate_cost_usd(self.config.model, in_tok, out_tok)
                 return LLMResponse(
@@ -370,8 +410,8 @@ class DeskLLMClient:
                     cost_usd=cost_usd,
                     model=self.config.model,
                     provider=self.config.provider,
+                    uncached_baseline_cost_usd=cost_usd,
                 )
-
             except Exception as exc:
                 last_error_msg = self._handle_retry_or_raise(exc, attempt)
 
@@ -380,50 +420,23 @@ class DeskLLMClient:
             f"[{self.config.provider}:{self.config.model}]: {last_error_msg}"
         )
 
-    @staticmethod
-    def _strip_json_fences(raw: str) -> str:
-        text = raw.strip()
-        if text.startswith("```"):
-            lines = text.splitlines()
-            if lines and lines[0].startswith("```"):
-                lines = lines[1:]
-            if lines and lines[-1].strip() == "```":
-                lines = lines[:-1]
-            text = "\n".join(lines).strip()
-        return text
-
     def _handle_retry_or_raise(self, exc: Exception, attempt: int) -> str:
         is_retryable, reason = self._classify_exception(exc)
         if not is_retryable:
-            raise LLMError(
-                f"Non-retryable {self.config.provider} error ({self.config.model}): {reason}"
-            ) from exc
-
+            raise LLMError(f"Non-retryable {self.config.provider} error ({self.config.model}): {reason}") from exc
         if attempt < self.max_attempts:
             delay = self.base_backoff_seconds * (2 ** (attempt - 1)) + random.uniform(0.05, 0.25)
-            print(
-                f"\n[Retry {attempt}/{self.max_attempts}] {reason} — retrying in {delay:.2f}s...",
-                file=sys.stderr,
-            )
+            print(f"\n[Retry {attempt}/{self.max_attempts}] {reason} — retrying in {delay:.2f}s...", file=sys.stderr)
             time.sleep(delay)
-        else:
-            print(
-                f"\n[Attempt {attempt}/{self.max_attempts}] {reason} — max retries exhausted.",
-                file=sys.stderr,
-            )
         return reason
 
     def _validate_credentials(self) -> None:
         if self.config.provider == "bedrock":
             if not (self.config.aws_access_key_id and self.config.aws_secret_access_key):
-                raise LLMError(
-                    "Missing AWS credentials. Set AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY in .env."
-                )
+                raise LLMError("Missing AWS credentials in .env.")
         elif self.config.provider == "azure":
             if not (self.config.azure_base_url and self.config.azure_api_key):
-                raise LLMError(
-                    "Missing Azure credentials. Set AZURE_OPENAI_BASE_URL and AZURE_OPENAI_API_KEY in .env."
-                )
+                raise LLMError("Missing Azure credentials in .env.")
 
     def _make_bedrock_client(self) -> Any:
         boto_cfg = BotocoreConfig(
@@ -466,59 +479,39 @@ class DeskLLMClient:
                 for tc in msg["tool_calls"]:
                     raw_args = tc.get("arguments", {})
                     input_obj = raw_args if isinstance(raw_args, dict) else {"_raw": raw_args}
-                    blocks.append(
-                        {
-                            "type": "tool_use",
-                            "id": tc["id"],
-                            "name": tc["name"],
-                            "input": input_obj,
-                        }
-                    )
+                    blocks.append({"type": "tool_use", "id": tc["id"], "name": tc["name"], "input": input_obj})
                 converted.append({"role": "assistant", "content": blocks})
             else:
                 converted.append({"role": str(role), "content": str(msg.get("content", ""))})
         return converted
 
     @staticmethod
-    def _to_azure_messages(
-        messages: list[dict[str, Any]],
-        system_prompt: str,
-    ) -> list[dict[str, Any]]:
+    def _to_azure_messages(messages: list[dict[str, Any]], system_prompt: str) -> list[dict[str, Any]]:
         converted: list[dict[str, Any]] = [{"role": "system", "content": system_prompt}]
         for msg in messages:
             role = msg.get("role")
             if role == "tool_results":
                 for r in msg.get("results", []):
-                    converted.append(
-                        {
-                            "role": "tool",
-                            "tool_call_id": r["tool_call_id"],
-                            "content": str(r["content"]),
-                        }
-                    )
+                    converted.append({"role": "tool", "tool_call_id": r["tool_call_id"], "content": str(r["content"])})
                 note = str(msg.get("note") or "").strip()
                 if note:
                     converted.append({"role": "user", "content": note})
             elif role == "assistant" and msg.get("tool_calls"):
                 txt = str(msg.get("content") or "").strip()
-                oai_calls = []
-                for tc in msg["tool_calls"]:
-                    args = tc.get("arguments", {})
-                    arg_str = json.dumps(args, ensure_ascii=False) if isinstance(args, dict) else str(args)
-                    oai_calls.append(
-                        {
-                            "id": tc["id"],
-                            "type": "function",
-                            "function": {"name": tc["name"], "arguments": arg_str},
-                        }
-                    )
-                converted.append(
+                oai_calls = [
                     {
-                        "role": "assistant",
-                        "content": txt if txt else None,
-                        "tool_calls": oai_calls,
+                        "id": tc["id"],
+                        "type": "function",
+                        "function": {
+                            "name": tc["name"],
+                            "arguments": json.dumps(tc.get("arguments", {}), ensure_ascii=False)
+                            if isinstance(tc.get("arguments"), dict)
+                            else str(tc.get("arguments", "{}")),
+                        },
                     }
-                )
+                    for tc in msg["tool_calls"]
+                ]
+                converted.append({"role": "assistant", "content": txt if txt else None, "tool_calls": oai_calls})
             else:
                 converted.append({"role": str(role), "content": str(msg.get("content", ""))})
         return converted
@@ -529,32 +522,48 @@ class DeskLLMClient:
         system_prompt: str,
         max_tokens: int,
         temperature: float,
-    ) -> tuple[str, int, int]:
+        enable_prompt_cache: bool = False,
+    ) -> tuple[str, int, int, int, int]:
         bedrock = self._make_bedrock_client()
-        # Omit temperature: claude-sonnet-5-5 on Bedrock rejects deprecated temperature param
+        sys_field: Any = (
+            [{"type": "text", "text": system_prompt, "cache_control": {"type": "ephemeral"}}]
+            if enable_prompt_cache
+            else system_prompt
+        )
         payload: dict[str, Any] = {
             "anthropic_version": "bedrock-2023-05-31",
             "max_tokens": max_tokens,
-            "system": system_prompt,
+            "system": sys_field,
             "messages": messages,
         }
-        response = bedrock.invoke_model(
-            modelId=self.config.model,
-            contentType="application/json",
-            accept="application/json",
-            body=json.dumps(payload),
-        )
+        try:
+            response = bedrock.invoke_model(
+                modelId=self.config.model,
+                contentType="application/json",
+                accept="application/json",
+                body=json.dumps(payload),
+            )
+        except ClientError as exc:
+            if enable_prompt_cache and "cache_control" in str(exc):
+                payload["system"] = system_prompt
+                response = bedrock.invoke_model(
+                    modelId=self.config.model,
+                    contentType="application/json",
+                    accept="application/json",
+                    body=json.dumps(payload),
+                )
+            else:
+                raise
+
         body = json.loads(response["body"].read())
-        text_parts = [
-            block.get("text", "")
-            for block in body.get("content", [])
-            if block.get("type") == "text"
-        ]
+        text_parts = [b.get("text", "") for b in body.get("content", []) if b.get("type") == "text"]
         usage = body.get("usage", {})
         return (
             "".join(text_parts).strip(),
-            int(usage.get("input_tokens", 0)),
-            int(usage.get("output_tokens", 0)),
+            int(usage.get("input_tokens", 0) or 0),
+            int(usage.get("output_tokens", 0) or 0),
+            int(usage.get("cache_creation_input_tokens", 0) or 0),
+            int(usage.get("cache_read_input_tokens", 0) or 0),
         )
 
     def _call_bedrock_with_tools(
@@ -564,36 +573,57 @@ class DeskLLMClient:
         system_prompt: str,
         max_tokens: int,
         temperature: float,
-    ) -> tuple[str, list[dict[str, Any]], int, int]:
+        enable_prompt_cache: bool = False,
+    ) -> tuple[str, list[dict[str, Any]], int, int, int, int]:
         bedrock = self._make_bedrock_client()
         bedrock_tools = [
-            {
-                "name": t["name"],
-                "description": t["description"],
-                "input_schema": t["parameters"],
-            }
+            {"name": t["name"], "description": t["description"], "input_schema": t["parameters"]}
             for t in tools
         ]
-        # Omit temperature: claude-sonnet-5-5 on Bedrock rejects deprecated temperature param
+        if enable_prompt_cache and bedrock_tools:
+            bedrock_tools[-1] = {**bedrock_tools[-1], "cache_control": {"type": "ephemeral"}}
+
+        sys_field: Any = (
+            [{"type": "text", "text": system_prompt, "cache_control": {"type": "ephemeral"}}]
+            if enable_prompt_cache
+            else system_prompt
+        )
         payload: dict[str, Any] = {
             "anthropic_version": "bedrock-2023-05-31",
             "max_tokens": max_tokens,
-            "system": system_prompt,
+            "system": sys_field,
             "messages": self._to_bedrock_messages(messages),
         }
         if bedrock_tools:
             payload["tools"] = bedrock_tools
 
-        response = bedrock.invoke_model(
-            modelId=self.config.model,
-            contentType="application/json",
-            accept="application/json",
-            body=json.dumps(payload),
-        )
+        try:
+            response = bedrock.invoke_model(
+                modelId=self.config.model,
+                contentType="application/json",
+                accept="application/json",
+                body=json.dumps(payload),
+            )
+        except ClientError as exc:
+            if enable_prompt_cache and "cache_control" in str(exc):
+                payload["system"] = system_prompt
+                if bedrock_tools and "cache_control" in bedrock_tools[-1]:
+                    bedrock_tools[-1].pop("cache_control", None)
+                response = bedrock.invoke_model(
+                    modelId=self.config.model,
+                    contentType="application/json",
+                    accept="application/json",
+                    body=json.dumps(payload),
+                )
+            else:
+                raise
+
         body = json.loads(response["body"].read())
         usage = body.get("usage", {})
-        in_tok = int(usage.get("input_tokens", 0))
-        out_tok = int(usage.get("output_tokens", 0))
+        uncached_in = int(usage.get("input_tokens", 0) or 0)
+        out_tok = int(usage.get("output_tokens", 0) or 0)
+        c_write = int(usage.get("cache_creation_input_tokens", 0) or 0)
+        c_read = int(usage.get("cache_read_input_tokens", 0) or 0)
 
         text_parts: list[str] = []
         tool_calls: list[dict[str, Any]] = []
@@ -603,14 +633,9 @@ class DeskLLMClient:
                 text_parts.append(block.get("text", ""))
             elif btype == "tool_use":
                 tool_calls.append(
-                    {
-                        "id": str(block.get("id", "")),
-                        "name": str(block.get("name", "")),
-                        "arguments": block.get("input", {}),
-                    }
+                    {"id": str(block.get("id", "")), "name": str(block.get("name", "")), "arguments": block.get("input", {})}
                 )
-
-        return "".join(text_parts).strip(), tool_calls, in_tok, out_tok
+        return "".join(text_parts).strip(), tool_calls, uncached_in, out_tok, c_write, c_read
 
     def _call_bedrock_structured(
         self,
@@ -622,52 +647,10 @@ class DeskLLMClient:
         temperature: float,
     ) -> tuple[str, int, int]:
         bedrock = self._make_bedrock_client()
-
-        # 1) Try native JSON Schema structured output (output_config)
-        native_payload: dict[str, Any] = {
+        payload: dict[str, Any] = {
             "anthropic_version": "bedrock-2023-05-31",
             "max_tokens": max_tokens,
             "system": system_prompt,
-            "messages": messages,
-            "output_config": {
-                "format": {
-                    "type": "json_schema",
-                    "schema": strict_schema,
-                }
-            },
-        }
-        try:
-            response = bedrock.invoke_model(
-                modelId=self.config.model,
-                contentType="application/json",
-                accept="application/json",
-                body=json.dumps(native_payload),
-            )
-            body = json.loads(response["body"].read())
-            usage = body.get("usage", {})
-            in_tok = int(usage.get("input_tokens", 0))
-            out_tok = int(usage.get("output_tokens", 0))
-            text_parts = [
-                block.get("text", "")
-                for block in body.get("content", [])
-                if block.get("type") == "text"
-            ]
-            return self._strip_json_fences("".join(text_parts)), in_tok, out_tok
-        except ClientError as exc:
-            err_code = exc.response.get("Error", {}).get("Code", "")
-            if err_code != "ValidationException":
-                raise
-
-        # 2) Fallback: schema-typed tool with tool_choice="auto" (claude-sonnet-5-5 disallows "tool"/"any")
-        tool_system = (
-            f"{system_prompt}\n\n"
-            f"IMPORTANT: Return your final answer exclusively by calling the `{schema_name}` tool "
-            "with arguments strictly matching its JSON schema. Do not reply with plain prose."
-        )
-        tool_payload: dict[str, Any] = {
-            "anthropic_version": "bedrock-2023-05-31",
-            "max_tokens": max_tokens,
-            "system": tool_system,
             "messages": messages,
             "tools": [
                 {
@@ -676,31 +659,27 @@ class DeskLLMClient:
                     "input_schema": strict_schema,
                 }
             ],
-            "tool_choice": {"type": "auto"},
+            "tool_choice": {"type": "tool", "name": schema_name},
         }
         response = bedrock.invoke_model(
             modelId=self.config.model,
             contentType="application/json",
             accept="application/json",
-            body=json.dumps(tool_payload),
+            body=json.dumps(payload),
         )
         body = json.loads(response["body"].read())
         usage = body.get("usage", {})
         in_tok = int(usage.get("input_tokens", 0))
         out_tok = int(usage.get("output_tokens", 0))
-
         for block in body.get("content", []):
             if block.get("type") == "tool_use" and block.get("name") == schema_name:
                 tool_input = block.get("input", {})
-                serialized = (
-                    tool_input
-                    if isinstance(tool_input, str)
-                    else json.dumps(tool_input, ensure_ascii=False)
+                return (
+                    tool_input if isinstance(tool_input, str) else json.dumps(tool_input, ensure_ascii=False),
+                    in_tok,
+                    out_tok,
                 )
-                return serialized, in_tok, out_tok
-
-        text_parts = [b.get("text", "") for b in body.get("content", []) if b.get("type") == "text"]
-        return self._strip_json_fences("".join(text_parts)), in_tok, out_tok
+        return "".join(b.get("text", "") for b in body.get("content", []) if b.get("type") == "text").strip(), in_tok, out_tok
 
     def _stream_bedrock(
         self,
@@ -711,7 +690,6 @@ class DeskLLMClient:
         on_token: Callable[[str], None] | None,
     ) -> tuple[str, int, int]:
         bedrock = self._make_bedrock_client()
-        # Omit temperature: claude-sonnet-5-5 on Bedrock rejects deprecated temperature param
         payload: dict[str, Any] = {
             "anthropic_version": "bedrock-2023-05-31",
             "max_tokens": max_tokens,
@@ -727,42 +705,24 @@ class DeskLLMClient:
         chunks: list[str] = []
         in_tok = 0
         out_tok = 0
-
         for event in response.get("body", []):
             chunk_obj = event.get("chunk")
             if not chunk_obj:
                 continue
             data = json.loads(chunk_obj["bytes"].decode("utf-8"))
-            event_type = data.get("type")
-
-            if event_type == "message_start":
-                usage = data.get("message", {}).get("usage", {})
-                in_tok = int(usage.get("input_tokens", in_tok) or in_tok)
-            elif event_type == "content_block_delta":
-                delta = data.get("delta", {})
-                if delta.get("type") == "text_delta":
-                    piece = delta.get("text", "")
-                    if piece:
-                        chunks.append(piece)
-                        if on_token:
-                            on_token(piece)
-            elif event_type == "message_delta":
-                usage = data.get("usage", {})
-                out_tok = int(usage.get("output_tokens", out_tok) or out_tok)
-
-            metrics = data.get("amazon-bedrock-invocationMetrics")
-            if metrics:
-                in_tok = in_tok or int(metrics.get("inputTokenCount", 0) or 0)
-                out_tok = out_tok or int(metrics.get("outputTokenCount", 0) or 0)
-
+            et = data.get("type")
+            if et == "message_start":
+                in_tok = int(data.get("message", {}).get("usage", {}).get("input_tokens", in_tok) or in_tok)
+            elif et == "content_block_delta":
+                piece = data.get("delta", {}).get("text", "")
+                if piece:
+                    chunks.append(piece)
+                    if on_token:
+                        on_token(piece)
+            elif et == "message_delta":
+                out_tok = int(data.get("usage", {}).get("output_tokens", out_tok) or out_tok)
         full_text = "".join(chunks).strip()
-        if in_tok == 0:
-            in_tok = estimate_token_count(system_prompt) + sum(
-                estimate_token_count(str(m.get("content", ""))) for m in messages
-            )
-        if out_tok == 0:
-            out_tok = estimate_token_count(full_text)
-        return full_text, in_tok, out_tok
+        return full_text, in_tok or estimate_token_count(system_prompt), out_tok or estimate_token_count(full_text)
 
     def _call_azure(
         self,
@@ -770,27 +730,19 @@ class DeskLLMClient:
         system_prompt: str,
         max_tokens: int,
         temperature: float,
-    ) -> tuple[str, int, int]:
-        client = OpenAI(
-            base_url=self.config.azure_base_url,
-            api_key=self.config.azure_api_key,
-            timeout=self.config.timeout_seconds,
-            max_retries=0,
-        )
-        full_messages: list[dict[str, Any]] = [
-            {"role": "system", "content": system_prompt},
-            *messages,
-        ]
-        completion_budget = max(max_tokens, 256)
+    ) -> tuple[str, int, int, int, int]:
+        client = OpenAI(base_url=self.config.azure_base_url, api_key=self.config.azure_api_key, timeout=self.config.timeout_seconds, max_retries=0)
         response = client.chat.completions.create(
             model=self.config.model,
-            messages=full_messages,  # type: ignore[arg-type]
-            max_completion_tokens=completion_budget,
+            messages=[{"role": "system", "content": system_prompt}, *messages],  # type: ignore[arg-type]
+            max_completion_tokens=max(max_tokens, 256),
         )
         text = (response.choices[0].message.content or "").strip() if response.choices else ""
-        in_tok = int(getattr(response.usage, "prompt_tokens", 0) or 0)
+        prompt_tok = int(getattr(response.usage, "prompt_tokens", 0) or 0)
         out_tok = int(getattr(response.usage, "completion_tokens", 0) or 0)
-        return text, in_tok, out_tok
+        details = getattr(response.usage, "prompt_tokens_details", None)
+        c_read = int(getattr(details, "cached_tokens", 0) or 0) if details else 0
+        return text, max(0, prompt_tok - c_read), out_tok, 0, c_read
 
     def _call_azure_with_tools(
         self,
@@ -799,30 +751,16 @@ class DeskLLMClient:
         system_prompt: str,
         max_tokens: int,
         allow_tool_calls: bool = True,
-    ) -> tuple[str, list[dict[str, Any]], int, int]:
-        client = OpenAI(
-            base_url=self.config.azure_base_url,
-            api_key=self.config.azure_api_key,
-            timeout=self.config.timeout_seconds,
-            max_retries=0,
-        )
+    ) -> tuple[str, list[dict[str, Any]], int, int, int, int]:
+        client = OpenAI(base_url=self.config.azure_base_url, api_key=self.config.azure_api_key, timeout=self.config.timeout_seconds, max_retries=0)
         azure_tools = [
-            {
-                "type": "function",
-                "function": {
-                    "name": t["name"],
-                    "description": t["description"],
-                    "parameters": t["parameters"],
-                },
-            }
+            {"type": "function", "function": {"name": t["name"], "description": t["description"], "parameters": t["parameters"]}}
             for t in tools
         ]
-        full_messages = self._to_azure_messages(messages=messages, system_prompt=system_prompt)
-        completion_budget = max(max_tokens, 512)
         kwargs: dict[str, Any] = {
             "model": self.config.model,
-            "messages": full_messages,
-            "max_completion_tokens": completion_budget,
+            "messages": self._to_azure_messages(messages=messages, system_prompt=system_prompt),
+            "max_completion_tokens": max(max_tokens, 512),
         }
         if azure_tools:
             kwargs["tools"] = azure_tools
@@ -832,26 +770,20 @@ class DeskLLMClient:
         response = client.chat.completions.create(**kwargs)
         msg = response.choices[0].message if response.choices else None
         text = (msg.content or "").strip() if msg else ""
-
         tool_calls: list[dict[str, Any]] = []
         if msg and getattr(msg, "tool_calls", None):
             for tc in msg.tool_calls:
-                raw_arg_str = tc.function.arguments or "{}"
                 try:
-                    parsed_args = json.loads(raw_arg_str)
+                    parsed_args = json.loads(tc.function.arguments or "{}")
                 except json.JSONDecodeError:
-                    parsed_args = {"_malformed_json": raw_arg_str}
-                tool_calls.append(
-                    {
-                        "id": str(tc.id),
-                        "name": str(tc.function.name),
-                        "arguments": parsed_args,
-                    }
-                )
+                    parsed_args = {"_malformed_json": tc.function.arguments}
+                tool_calls.append({"id": str(tc.id), "name": str(tc.function.name), "arguments": parsed_args})
 
-        in_tok = int(getattr(response.usage, "prompt_tokens", 0) or 0)
+        prompt_tok = int(getattr(response.usage, "prompt_tokens", 0) or 0)
         out_tok = int(getattr(response.usage, "completion_tokens", 0) or 0)
-        return text, tool_calls, in_tok, out_tok
+        details = getattr(response.usage, "prompt_tokens_details", None)
+        c_read = int(getattr(details, "cached_tokens", 0) or 0) if details else 0
+        return text, tool_calls, max(0, prompt_tok - c_read), out_tok, 0, c_read
 
     def _call_azure_structured(
         self,
@@ -861,47 +793,24 @@ class DeskLLMClient:
         system_prompt: str,
         max_tokens: int,
     ) -> tuple[str, int, int]:
-        client = OpenAI(
-            base_url=self.config.azure_base_url,
-            api_key=self.config.azure_api_key,
-            timeout=self.config.timeout_seconds,
-            max_retries=0,
-        )
-        full_messages: list[dict[str, Any]] = [
-            {"role": "system", "content": system_prompt},
-            *messages,
-        ]
-        completion_budget = max(max_tokens, 512)
+        client = OpenAI(base_url=self.config.azure_base_url, api_key=self.config.azure_api_key, timeout=self.config.timeout_seconds, max_retries=0)
+        full_messages: list[dict[str, Any]] = [{"role": "system", "content": system_prompt}, *messages]
         try:
             response = client.chat.completions.create(
                 model=self.config.model,
                 messages=full_messages,  # type: ignore[arg-type]
-                max_completion_tokens=completion_budget,
-                response_format={
-                    "type": "json_schema",
-                    "json_schema": {
-                        "name": schema_name,
-                        "strict": True,
-                        "schema": strict_schema,
-                    },
-                },
+                max_completion_tokens=max(max_tokens, 512),
+                response_format={"type": "json_schema", "json_schema": {"name": schema_name, "strict": True, "schema": strict_schema}},
             )
         except BadRequestError:
-            schema_prompt = (
-                f"{system_prompt}\n\nReturn ONLY raw JSON conforming strictly to this schema:\n"
-                f"{json.dumps(strict_schema)}"
-            )
             response = client.chat.completions.create(
                 model=self.config.model,
-                messages=[{"role": "system", "content": schema_prompt}, *messages],  # type: ignore[arg-type]
-                max_completion_tokens=completion_budget,
+                messages=[{"role": "system", "content": f"{system_prompt}\nReturn JSON matching:\n{json.dumps(strict_schema)}"}, *messages],  # type: ignore[arg-type]
+                max_completion_tokens=max(max_tokens, 512),
                 response_format={"type": "json_object"},
             )
-
         text = (response.choices[0].message.content or "").strip() if response.choices else ""
-        in_tok = int(getattr(response.usage, "prompt_tokens", 0) or 0)
-        out_tok = int(getattr(response.usage, "completion_tokens", 0) or 0)
-        return self._strip_json_fences(text), in_tok, out_tok
+        return text, int(getattr(response.usage, "prompt_tokens", 0) or 0), int(getattr(response.usage, "completion_tokens", 0) or 0)
 
     def _stream_azure(
         self,
@@ -910,64 +819,28 @@ class DeskLLMClient:
         max_tokens: int,
         on_token: Callable[[str], None] | None,
     ) -> tuple[str, int, int]:
-        client = OpenAI(
-            base_url=self.config.azure_base_url,
-            api_key=self.config.azure_api_key,
-            timeout=self.config.timeout_seconds,
-            max_retries=0,
+        client = OpenAI(base_url=self.config.azure_base_url, api_key=self.config.azure_api_key, timeout=self.config.timeout_seconds, max_retries=0)
+        stream = client.chat.completions.create(
+            model=self.config.model,
+            messages=[{"role": "system", "content": system_prompt}, *messages],  # type: ignore[arg-type]
+            max_completion_tokens=max(max_tokens, 256),
+            stream=True,
         )
-        full_messages: list[dict[str, Any]] = [
-            {"role": "system", "content": system_prompt},
-            *messages,
-        ]
-        completion_budget = max(max_tokens, 256)
-        try:
-            stream = client.chat.completions.create(
-                model=self.config.model,
-                messages=full_messages,  # type: ignore[arg-type]
-                max_completion_tokens=completion_budget,
-                stream=True,
-                stream_options={"include_usage": True},
-            )
-        except BadRequestError:
-            stream = client.chat.completions.create(
-                model=self.config.model,
-                messages=full_messages,  # type: ignore[arg-type]
-                max_completion_tokens=completion_budget,
-                stream=True,
-            )
-
         chunks: list[str] = []
-        in_tok = 0
-        out_tok = 0
-
         for chunk in stream:
             if getattr(chunk, "choices", None):
-                delta = chunk.choices[0].delta
-                piece = getattr(delta, "content", None) or ""
+                piece = getattr(chunk.choices[0].delta, "content", None) or ""
                 if piece:
                     chunks.append(piece)
                     if on_token:
                         on_token(piece)
-            usage = getattr(chunk, "usage", None)
-            if usage is not None:
-                in_tok = int(getattr(usage, "prompt_tokens", 0) or in_tok)
-                out_tok = int(getattr(usage, "completion_tokens", 0) or out_tok)
-
         full_text = "".join(chunks).strip()
-        if in_tok == 0:
-            in_tok = estimate_token_count(system_prompt) + sum(
-                estimate_token_count(str(m.get("content", ""))) for m in messages
-            )
-        if out_tok == 0:
-            out_tok = estimate_token_count(full_text)
-        return full_text, in_tok, out_tok
+        return full_text, estimate_token_count(system_prompt), estimate_token_count(full_text)
 
     @staticmethod
     def _classify_exception(exc: Exception) -> tuple[bool, str]:
         if isinstance(exc, SimulatedTransientError):
             return True, str(exc)
-
         if isinstance(exc, (ReadTimeoutError, ConnectTimeoutError, EndpointConnectionError)):
             return True, f"Network/Timeout error: {exc}"
         if isinstance(exc, NoCredentialsError):
@@ -977,10 +850,7 @@ class DeskLLMClient:
             code = err.get("Code", "Unknown")
             msg = err.get("Message", str(exc))
             http_status = exc.response.get("ResponseMetadata", {}).get("HTTPStatusCode", 0)
-            if code in RETRYABLE_BEDROCK_CODES or http_status in {429, 500, 502, 503, 504}:
-                return True, f"Bedrock {code} (HTTP {http_status}): {msg}"
-            return False, f"Bedrock {code} (HTTP {http_status}): {msg}"
-
+            return (code in RETRYABLE_BEDROCK_CODES or http_status in {429, 500, 502, 503, 504}), f"Bedrock {code} (HTTP {http_status}): {msg}"
         if isinstance(exc, RateLimitError):
             return True, f"Rate limit (HTTP 429): {exc.message}"
         if isinstance(exc, (APITimeoutError, APIConnectionError)):
@@ -988,9 +858,7 @@ class DeskLLMClient:
         if isinstance(exc, InternalServerError):
             return True, f"Server error (HTTP {exc.status_code}): {exc.message}"
         if isinstance(exc, AuthenticationError):
-            return False, f"Authentication failed (HTTP 401/403): {exc.message}"
+            return False, f"Authentication failed: {exc.message}"
         if isinstance(exc, APIStatusError):
-            retryable = exc.status_code in {408, 429, 500, 502, 503, 504}
-            return retryable, f"API HTTP {exc.status_code}: {exc.message}"
-
+            return exc.status_code in {408, 429, 500, 502, 503, 504}, f"API HTTP {exc.status_code}: {exc.message}"
         return False, str(exc)

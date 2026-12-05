@@ -11,6 +11,7 @@ from rich.table import Table
 
 from desk.agent.loop import AgentBudget, AgentRunResult, ToolBackend, run_agent_loop
 from desk.config import DeskConfig
+from desk.context.engine import ContextEngineeringConfig
 from desk.llm.chat_session import ChatSession
 from desk.llm.client import DeskLLMClient, LLMError
 from desk.llm.extractor import (
@@ -21,6 +22,7 @@ from desk.llm.extractor import (
 )
 from desk.mcp_ext.client import MCPToolRouter
 from desk.mcp_ext.server import run_server as run_mcp_server
+from desk.memory.store import CustomerMemoryStore
 from desk.rag.indexer import ingest_advanced_knowledge, ingest_policies_naive
 from desk.rag.rag_eval import AblationRow, run_rag_ablation
 from desk.rag.retriever import (
@@ -63,7 +65,7 @@ def _resolve_tool_backend(
         if cand_path.exists():
             router = MCPToolRouter(config_path=cand_path, data_dir=cfg.data_dir)
             defs = router.definitions
-            return router, f"MCP Router ({len(router.servers)} servers, {len(defs)} tools)"
+            return router, f"MCP ({len(router.servers)} servers, {len(defs)} catalog tools)"
     reg = ToolRegistry(data_dir=cfg.data_dir)
     return reg, f"Local Registry ({len(reg.definitions)} tools)"
 
@@ -72,7 +74,6 @@ def _print_debug_chunks(chunks: list[RetrievedChunk], rewritten_query: str | Non
     console = Console()
     if rewritten_query:
         typer.secho(f"[Search Query]: {rewritten_query}", fg=typer.colors.MAGENTA)
-
     table = Table(title="Retrieved Context Chunks")
     table.add_column("Rank", justify="right")
     table.add_column("Chunk ID", style="bold yellow")
@@ -80,111 +81,95 @@ def _print_debug_chunks(chunks: list[RetrievedChunk], rewritten_query: str | Non
     table.add_column("RRF / Sim", justify="right", style="cyan")
     table.add_column("Rerank", justify="right", style="green")
     table.add_column("Preview")
-
     for rank, ch in enumerate(chunks, start=1):
         eff_dt = str(ch.metadata.get("effective_date", "-"))
         score_col = f"{ch.rrf_score:.4f}" if ch.rrf_score else f"{ch.similarity:.4f}"
         rerank_col = f"{ch.rerank_score:.3f}" if ch.rerank_score else "-"
-        sup_tag = f"[Supersedes {ch.supersedes_note}] " if ch.supersedes_note else ""
-        preview = (sup_tag + " ".join(ch.text.splitlines()))[:88] + "..."
+        preview = (" ".join(ch.text.splitlines()))[:85] + "..."
         table.add_row(str(rank), ch.chunk_id, eff_dt, score_col, rerank_col, preview)
-    console.print(table)
-
-
-def _print_tool_trace(
-    executed: list[ToolCallRecord],
-    blocked: list[dict[str, Any]],
-    detailed: bool = False,
-) -> None:
-    if not executed and not blocked:
-        return
-    if not detailed:
-        summary = ", ".join(f"{r.name}({'OK' if r.ok else r.error_code})" for r in executed)
-        typer.secho(f"[Tools Round 1]: {summary}", fg=typer.colors.YELLOW)
-        return
-
-    console = Console()
-    table = Table(title="Single-Round Tool Execution Trace")
-    table.add_column("#", justify="right")
-    table.add_column("Tool", style="bold yellow")
-    table.add_column("Arguments")
-    table.add_column("Status", justify="center")
-    table.add_column("Latency", justify="right", style="cyan")
-    table.add_column("Result Preview")
-
-    for idx, rec in enumerate(executed, start=1):
-        status_str = "OK" if rec.ok else f"ERR:{rec.error_code}"
-        preview = rec.result_json[:90] + ("..." if len(rec.result_json) > 90 else "")
-        table.add_row(
-            str(idx),
-            rec.name,
-            json.dumps(rec.arguments, ensure_ascii=False),
-            status_str,
-            f"{rec.latency_ms:.1f}ms",
-            preview,
-        )
     console.print(table)
 
 
 def _print_agent_trace(result: AgentRunResult, backend_label: str = "MCP") -> None:
     console = Console()
     title = (
-        f"Challenge 8 — Agent Loop Step Trace [{backend_label}] "
-        f"(status={result.stopped_by} | steps={len(result.steps)})"
+        f"Challenge 9 — Context-Engineered Trace [{backend_label}] "
+        f"(status={result.stopped_by} | steps={len(result.steps)} | "
+        f"compactions={result.compactions_performed} | spilled={result.artifacts_spilled})"
     )
     table = Table(title=title)
     table.add_column("Step", justify="right")
     table.add_column("Tool / Phase", style="bold yellow")
-    table.add_column("Arguments")
-    table.add_column("Result Size", justify="right", style="green")
-    table.add_column("Tokens (in+out)", justify="right", style="cyan")
+    table.add_column("Meter (Sys/Tools/Hist/Res)", justify="right", style="magenta")
+    table.add_column("Billed Tok (CacheR)", justify="right", style="cyan")
+    table.add_column("Result", justify="right", style="green")
     table.add_column("Elapsed", justify="right")
 
     for st in result.steps:
-        tok_label = f"{st.input_tokens}+{st.output_tokens}={st.total_tokens}"
+        bd = st.budget_breakdown
+        meter_str = f"{bd.system_tokens}/{bd.tools_tokens}/{bd.history_tokens}/{bd.tool_results_tokens}"
+        if bd.compacted_this_step:
+            meter_str += " [C]"
+        tok_label = f"{st.input_tokens}+{st.output_tokens} ({st.cache_read_tokens})"
         if st.tool_records:
             for idx, rec in enumerate(st.tool_records):
-                step_col = str(st.step) if idx == 0 else ""
-                tok_col = tok_label if idx == 0 else ""
-                el_col = f"{st.elapsed_s:.2f}s" if idx == 0 else ""
-                arg_str = json.dumps(rec.arguments, ensure_ascii=False)
-                if len(arg_str) > 78:
-                    arg_str = arg_str[:75] + "..."
                 status_tag = "" if rec.ok else f" [{rec.error_code}]"
                 table.add_row(
-                    step_col,
+                    str(st.step) if idx == 0 else "",
                     f"{rec.name}{status_tag}",
-                    arg_str,
+                    meter_str if idx == 0 else "",
+                    tok_label if idx == 0 else "",
                     f"{rec.result_bytes:,} B",
-                    tok_col,
-                    el_col,
+                    f"{st.elapsed_s:.1f}s" if idx == 0 else "",
                 )
         else:
             table.add_row(
                 str(st.step),
                 f"[{st.kind.upper()}]",
-                st.note or st.kind,
-                "-",
+                meter_str,
                 tok_label,
-                f"{st.elapsed_s:.2f}s",
+                st.note or "-",
+                f"{st.elapsed_s:.1f}s",
             )
 
     console.print(table)
     if result.outbox_files:
-        typer.secho(
-            f"[Outbox Drafts Saved ({len(result.outbox_files)})]: {', '.join(result.outbox_files)}",
-            fg=typer.colors.GREEN,
+        typer.secho(f"[Outbox Drafts ({len(result.outbox_files)})]: {', '.join(result.outbox_files)}", fg=typer.colors.GREEN)
+
+
+@app.command("memory")
+def memory_command(
+    customer: Annotated[str | None, typer.Option("--customer", "-c", help="Filter by customer name.")] = None,
+) -> None:
+    """Inspect persistent per-customer long-term memory records in customer_memory.db."""
+    cfg = DeskConfig.from_env()
+    store = CustomerMemoryStore(cfg.data_dir / "customer_memory.db")
+    rows = store.recall_memories(customer)["memories"] if customer else store.list_all()
+    console = Console()
+    table = Table(title="Challenge 9 — Persistent Customer Long-Term Memory")
+    table.add_column("Customer", style="bold yellow")
+    table.add_column("Key", style="cyan")
+    table.add_column("Value")
+    table.add_column("Previous Value", style="dim")
+    table.add_column("Rev", justify="right", style="green")
+    table.add_column("Updated UTC")
+    for r in rows:
+        table.add_row(
+            str(r.get("customer") or r.get("customer_display")),
+            str(r.get("key") or r.get("memory_key")),
+            str(r.get("value") or r.get("memory_value")),
+            str(r.get("previous_value") or "-"),
+            str(r.get("revision", 1)),
+            str(r.get("updated_at", ""))[:19],
         )
+    console.print(table)
 
 
 @app.command("mcp-serve")
 def mcp_serve_command(
-    transport: Annotated[
-        str,
-        typer.Option("--transport", "-t", help="MCP transport: 'stdio' or 'http' (stateless 2026-07-28)."),
-    ] = "stdio",
-    host: Annotated[str, typer.Option("--host", help="Bind address for HTTP transport.")] = "127.0.0.1",
-    port: Annotated[int, typer.Option("--port", help="Bind port for HTTP transport.")] = 8765,
+    transport: Annotated[str, typer.Option("--transport", "-t")] = "stdio",
+    host: Annotated[str, typer.Option("--host")] = "127.0.0.1",
+    port: Annotated[int, typer.Option("--port")] = 8765,
 ) -> None:
     """Start the meridian-ops MCP server over stdio or stateless Streamable HTTP."""
     run_mcp_server(transport=transport.strip().lower(), host=host, port=port)
@@ -192,76 +177,48 @@ def mcp_serve_command(
 
 @app.command("mcp-inspect")
 def mcp_inspect_command(
-    mcp_config: Annotated[
-        str,
-        typer.Option("--mcp-config", help="Path to MCP servers JSON config."),
-    ] = "mcp_servers.json",
+    mcp_config: Annotated[str, typer.Option("--mcp-config")] = "mcp_servers.json",
 ) -> None:
     """Connect to all configured MCP servers and display discovered tools, resources, and prompts."""
     cfg = DeskConfig.from_env()
-    router = MCPToolRouter(config_path=Path(mcp_config), data_dir=cfg.data_dir)
-    reports = router.discover_all()
-
+    with MCPToolRouter(config_path=Path(mcp_config), data_dir=cfg.data_dir) as router:
+        reports = router.discover_all()
     console = Console()
-    table = Table(title=f"Challenge 8 — Configured MCP Servers ({mcp_config})")
+    table = Table(title=f"Configured MCP Servers ({mcp_config})")
     table.add_column("Server", style="bold yellow")
     table.add_column("Transport", justify="center")
     table.add_column("Status", justify="center")
     table.add_column("Tools Discovered", style="cyan")
     table.add_column("Resources", justify="right", style="green")
     table.add_column("Prompts", style="magenta")
-
     for rep in reports:
-        status = "ONLINE" if rep.ok else f"ERR: {rep.error}"
-        tools_str = ", ".join(rep.tools) if rep.tools else "-"
-        prompts_str = ", ".join(rep.prompts) if rep.prompts else "-"
         table.add_row(
             rep.server_name,
             rep.transport,
-            status,
-            tools_str,
+            "ONLINE" if rep.ok else f"ERR: {rep.error}",
+            ", ".join(rep.tools) if rep.tools else "-",
             str(len(rep.resources)),
-            prompts_str,
+            ", ".join(rep.prompts) if rep.prompts else "-",
         )
     console.print(table)
 
 
 @app.command("ingest")
 def ingest_command(
-    mode: Annotated[
-        str,
-        typer.Option("--mode", help="Index mode: 'both' (default), 'advanced', or 'naive'."),
-    ] = "both",
-    include_catalog: Annotated[
-        bool,
-        typer.Option("--include-catalog/--no-catalog", help="Index catalog.csv SKUs in advanced store."),
-    ] = True,
+    mode: Annotated[str, typer.Option("--mode")] = "both",
+    include_catalog: Annotated[bool, typer.Option("--include-catalog/--no-catalog")] = True,
     chunk_size: Annotated[int, typer.Option("--chunk-size")] = 500,
     chunk_overlap: Annotated[int, typer.Option("--chunk-overlap")] = 50,
 ) -> None:
     """Ingest Meridian policies and catalog idempotently into ChromaDB."""
-    mode_clean = mode.strip().lower()
-    if mode_clean not in {"both", "advanced", "naive"}:
-        typer.secho("Error: --mode must be 'both', 'advanced', or 'naive'.", fg=typer.colors.RED, err=True)
-        raise typer.Exit(code=2)
-
     cfg = DeskConfig.from_env()
+    mode_clean = mode.strip().lower()
     if mode_clean in {"both", "naive"}:
-        s_naive = ingest_policies_naive(
-            data_dir=cfg.data_dir, chunk_size=chunk_size, chunk_overlap=chunk_overlap
-        )
-        typer.secho(
-            f"Naive Ingest [{s_naive.collection_name}] -> files={s_naive.files_processed} | "
-            f"chunks={s_naive.chunks_built} | before={s_naive.count_before} | after={s_naive.count_after}",
-            fg=typer.colors.CYAN,
-        )
+        s_n = ingest_policies_naive(data_dir=cfg.data_dir, chunk_size=chunk_size, chunk_overlap=chunk_overlap)
+        typer.secho(f"Naive Ingest [{s_n.collection_name}] -> chunks={s_n.chunks_built} | after={s_n.count_after}", fg=typer.colors.CYAN)
     if mode_clean in {"both", "advanced"}:
-        s_adv = ingest_advanced_knowledge(data_dir=cfg.data_dir, include_catalog=include_catalog)
-        typer.secho(
-            f"Advanced Ingest [{s_adv.collection_name}] -> files={s_adv.files_processed} | "
-            f"chunks={s_adv.chunks_built} | before={s_adv.count_before} | after={s_adv.count_after}",
-            fg=typer.colors.GREEN,
-        )
+        s_a = ingest_advanced_knowledge(data_dir=cfg.data_dir, include_catalog=include_catalog)
+        typer.secho(f"Advanced Ingest [{s_a.collection_name}] -> chunks={s_a.chunks_built} | after={s_a.count_after}", fg=typer.colors.GREEN)
 
 
 @app.command("ask")
@@ -270,18 +227,13 @@ def ask_command(
     provider: Annotated[str | None, typer.Option("--provider", "-p")] = None,
     model: Annotated[str | None, typer.Option("--model", "-m")] = None,
     timeout: Annotated[float | None, typer.Option("--timeout")] = None,
-    mcp_config: Annotated[
-        str | None,
-        typer.Option("--mcp-config", help="MCP client config path (defaults to ./mcp_servers.json)."),
-    ] = None,
-    legacy_local_tools: Annotated[
-        bool,
-        typer.Option("--legacy-local-tools", help="Bypass MCP and use Ch06-07 in-process ToolRegistry."),
-    ] = False,
-    max_steps: Annotated[int, typer.Option("--max-steps")] = 12,
-    max_budget_tokens: Annotated[int, typer.Option("--max-budget-tokens")] = 80_000,
-    max_cost: Annotated[float, typer.Option("--max-cost")] = 0.60,
-    wall_timeout: Annotated[float, typer.Option("--wall-timeout")] = 180.0,
+    mcp_config: Annotated[str | None, typer.Option("--mcp-config")] = None,
+    legacy_local_tools: Annotated[bool, typer.Option("--legacy-local-tools")] = False,
+    context_eng: Annotated[bool, typer.Option("--context-eng/--no-context-eng", help="Enable Ch09 context engineering & on-demand tool search.")] = True,
+    max_steps: Annotated[int, typer.Option("--max-steps")] = 16,
+    max_budget_tokens: Annotated[int, typer.Option("--max-budget-tokens")] = 260_000,
+    max_cost: Annotated[float, typer.Option("--max-cost")] = 1.50,
+    wall_timeout: Annotated[float, typer.Option("--wall-timeout")] = 420.0,
     single_round: Annotated[bool, typer.Option("--single-round")] = False,
     top_k: Annotated[int, typer.Option("--top-k", "-k")] = 5,
     rag_only: Annotated[bool, typer.Option("--rag-only")] = False,
@@ -290,95 +242,48 @@ def ask_command(
     no_rag: Annotated[bool, typer.Option("--no-rag")] = False,
     simulate_failure: Annotated[str | None, typer.Option("--simulate-failure")] = None,
 ) -> None:
-    """Execute a multi-step operations task using Desk's config-driven MCP agent."""
-    if simulate_failure and simulate_failure not in {"429", "timeout"}:
-        typer.secho("Error: --simulate-failure must be '429' or 'timeout'.", fg=typer.colors.RED, err=True)
-        raise typer.Exit(code=2)
-
+    """Execute a multi-step operations task with Context Engineering, On-Demand Tools & Prompt Caching."""
     rewritten_q: str | None = None
     chunks: list[RetrievedChunk] = []
-    executed_tools: list[ToolCallRecord] = []
-    blocked_tools: list[dict[str, Any]] = []
     agent_result: AgentRunResult | None = None
     backend_label = "MCP"
+    backend: Any = None
 
     try:
-        cfg = DeskConfig.from_env(
-            provider_override=provider, model_override=model, timeout_override=timeout
-        )
-        client = DeskLLMClient(config=cfg, max_attempts=3, base_backoff_seconds=1.0)
+        cfg = DeskConfig.from_env(provider_override=provider, model_override=model, timeout_override=timeout)
+        client = DeskLLMClient(config=cfg, max_attempts=4, base_backoff_seconds=1.0)
 
         if no_rag:
             response = client.ask(question=question, simulate_failure=simulate_failure)
         elif rag_only:
             if rag_mode.strip().lower() == "naive":
-                response, chunks = answer_with_naive_rag(
-                    client=client,
-                    retriever=NaiveRAGRetriever(data_dir=cfg.data_dir),
-                    question=question,
-                    top_k=top_k,
-                    simulate_failure=simulate_failure,
-                )
+                response, chunks = answer_with_naive_rag(client=client, retriever=NaiveRAGRetriever(data_dir=cfg.data_dir), question=question, top_k=top_k, simulate_failure=simulate_failure)
             else:
-                response, chunks, rewritten_q = answer_with_advanced_rag(
-                    client=client,
-                    retriever=AdvancedRAGRetriever(data_dir=cfg.data_dir),
-                    question=question,
-                    top_k=top_k,
-                    simulate_failure=simulate_failure,
-                )
+                response, chunks, rewritten_q = answer_with_advanced_rag(client=client, retriever=AdvancedRAGRetriever(data_dir=cfg.data_dir), question=question, top_k=top_k, simulate_failure=simulate_failure)
         elif single_round:
-            registry = ToolRegistry(data_dir=cfg.data_dir)
-            outcome = run_single_tool_turn(
-                client=client, registry=registry, question=question, simulate_failure=simulate_failure
-            )
+            outcome = run_single_tool_turn(client=client, registry=ToolRegistry(data_dir=cfg.data_dir), question=question, simulate_failure=simulate_failure)
             response = outcome.response
-            executed_tools = outcome.executed_calls
-            blocked_tools = outcome.blocked_followup_calls
         else:
             backend, backend_label = _resolve_tool_backend(cfg, mcp_config, legacy_local_tools)
-            budget = AgentBudget(
-                max_steps=max_steps,
-                max_tokens=max_budget_tokens,
-                max_cost_usd=max_cost,
-                wall_timeout_seconds=wall_timeout,
-            )
-            agent_result = run_agent_loop(
-                client=client,
-                registry=backend,
-                question=question,
-                budget=budget,
-                simulate_failure=simulate_failure,
-            )
+            budget = AgentBudget(max_steps=max_steps, max_tokens=max_budget_tokens, max_cost_usd=max_cost, wall_timeout_seconds=wall_timeout)
+            ctx_cfg = ContextEngineeringConfig(enabled=context_eng, use_on_demand_tools=context_eng, enable_prompt_cache=context_eng)
+            agent_result = run_agent_loop(client=client, registry=backend, question=question, budget=budget, context_config=ctx_cfg, simulate_failure=simulate_failure)
             response = agent_result.response
     except (ValueError, FileNotFoundError, LLMError) as err:
         typer.secho(f"Error: {err}", fg=typer.colors.RED, err=True)
         raise typer.Exit(code=1)
+    finally:
+        if isinstance(backend, MCPToolRouter):
+            backend.close()
 
     if agent_result is not None and debug:
         _print_agent_trace(agent_result, backend_label=backend_label)
-    if executed_tools or blocked_tools:
-        _print_tool_trace(executed=executed_tools, blocked=blocked_tools, detailed=debug)
     if debug and chunks:
         _print_debug_chunks(chunks, rewritten_query=rewritten_q)
 
     typer.echo(response.text)
     typer.echo("")
     typer.secho(response.format_footer(), fg=typer.colors.CYAN)
-
-
-def _read_multiline_paste() -> str:
-    typer.secho("Paste multi-line text below. Type END on its own line when finished:", fg=typer.colors.YELLOW)
-    lines: list[str] = []
-    while True:
-        try:
-            line = input()
-        except EOFError:
-            break
-        if line.strip() == "END":
-            break
-        lines.append(line)
-    return "\n".join(lines).strip()
 
 
 @app.command("chat")
@@ -394,13 +299,9 @@ def chat_command(
     no_rag: Annotated[bool, typer.Option("--no-rag")] = False,
     debug: Annotated[bool, typer.Option("--debug")] = False,
 ) -> None:
-    """Start an interactive conversation with Desk backed by dynamic MCP servers."""
-    cfg = DeskConfig.from_env(
-        provider_override=provider,
-        model_override=model,
-        max_history_tokens_override=max_history_tokens,
-    )
-    client = DeskLLMClient(config=cfg, max_attempts=3, base_backoff_seconds=1.0)
+    """Start an interactive conversation with Desk backed by dynamic MCP servers and customer memory."""
+    cfg = DeskConfig.from_env(provider_override=provider, model_override=model, max_history_tokens_override=max_history_tokens)
+    client = DeskLLMClient(config=cfg, max_attempts=4, base_backoff_seconds=1.0)
 
     retriever: AdvancedRAGRetriever | NaiveRAGRetriever | None = None
     tool_backend: Any = None
@@ -408,16 +309,8 @@ def chat_command(
 
     if not no_rag:
         if rag_only:
-            if rag_mode.strip().lower() == "naive":
-                cand_naive = NaiveRAGRetriever(data_dir=cfg.data_dir)
-                if cand_naive.count() > 0:
-                    retriever = cand_naive
-                    mode_label = f"Naive RAG ON ({cand_naive.count()} chunks)"
-            else:
-                cand_adv = AdvancedRAGRetriever(data_dir=cfg.data_dir)
-                if cand_adv.count() > 0:
-                    retriever = cand_adv
-                    mode_label = f"Advanced RAG ON ({cand_adv.count()} chunks)"
+            retriever = NaiveRAGRetriever(data_dir=cfg.data_dir) if rag_mode.strip().lower() == "naive" else AdvancedRAGRetriever(data_dir=cfg.data_dir)
+            mode_label = f"{rag_mode.title()} RAG ON"
         else:
             tool_backend, mode_label = _resolve_tool_backend(cfg, mcp_config, legacy_local_tools)
 
@@ -426,88 +319,45 @@ def chat_command(
         sessions_dir=cfg.data_dir / "sessions",
         max_history_tokens=cfg.max_history_tokens,
         retriever=retriever,
-        rag_top_k=5 if isinstance(retriever, AdvancedRAGRetriever) else 4,
         tool_registry=tool_backend,
     )
-
     typer.secho(
-        f"Desk Chat Online [{cfg.provider}:{cfg.model}] | window={cfg.max_history_tokens} tok | {mode_label}\n"
-        "Commands: /reset | /save <name> | /load <name> | /paste | /quit",
+        f"Desk Chat Online [{cfg.provider}:{cfg.model}] | {mode_label}\n"
+        "Commands: /reset | /save <name> | /load <name> | /quit",
         fg=typer.colors.GREEN,
     )
-
     if load_session:
-        loaded_path = session.load(load_session)
-        typer.secho(f"Loaded '{load_session}' from {loaded_path}", fg=typer.colors.YELLOW)
+        session.load(load_session)
 
-    while True:
-        try:
-            raw_input = input("\nYou: ").strip()
-        except (EOFError, KeyboardInterrupt):
-            typer.echo("\nExiting Desk chat.")
-            break
-
-        if not raw_input:
-            continue
-
-        if raw_input.startswith("/"):
-            parts = raw_input.split(maxsplit=1)
-            cmd = parts[0].lower()
-            arg = parts[1].strip() if len(parts) > 1 else ""
-
-            if cmd in {"/quit", "/exit"}:
-                typer.echo("Exiting Desk chat.")
+    try:
+        while True:
+            try:
+                raw_input = input("\nYou: ").strip()
+            except (EOFError, KeyboardInterrupt):
                 break
-            if cmd == "/reset":
+            if not raw_input:
+                continue
+            if raw_input in {"/quit", "/exit"}:
+                break
+            if raw_input == "/reset":
                 session.reset()
-                typer.secho("Session history and token counters reset.", fg=typer.colors.YELLOW)
                 continue
-            if cmd == "/save":
-                if not arg:
-                    typer.secho("Usage: /save <name>", fg=typer.colors.RED)
-                    continue
-                typer.secho(f"Session saved to {session.save(arg)}", fg=typer.colors.YELLOW)
+            if raw_input.startswith("/save "):
+                typer.secho(f"Saved: {session.save(raw_input[6:].strip())}", fg=typer.colors.YELLOW)
                 continue
-            if cmd == "/load":
-                if not arg:
-                    typer.secho("Usage: /load <name>", fg=typer.colors.RED)
-                    continue
-                loaded_path = session.load(arg)
-                total_tok = session.cumulative_input_tokens + session.cumulative_output_tokens
-                typer.secho(
-                    f"Loaded '{arg}' from {loaded_path} ({len(session.messages)} msgs, {total_tok} tok).",
-                    fg=typer.colors.YELLOW,
-                )
-                continue
-            if cmd == "/paste":
-                raw_input = _read_multiline_paste()
-                if not raw_input:
-                    continue
-            else:
-                typer.secho("Commands: /reset, /save <name>, /load <name>, /paste, /quit", fg=typer.colors.RED)
+            if raw_input.startswith("/load "):
+                typer.secho(f"Loaded: {session.load(raw_input[6:].strip())}", fg=typer.colors.YELLOW)
                 continue
 
-        typer.secho("\nDesk: ", fg=typer.colors.BRIGHT_BLUE, nl=False)
-        try:
-            turn_result = session.send_turn(
-                user_input=raw_input,
-                on_token=lambda piece: print(piece, end="", flush=True),
-            )
+            typer.secho("\nDesk: ", fg=typer.colors.BRIGHT_BLUE, nl=False)
+            turn_result = session.send_turn(user_input=raw_input, on_token=lambda p: print(p, end="", flush=True))
             print()
             if debug and turn_result.agent_steps:
-                _print_agent_trace(
-                    AgentRunResult(
-                        response=turn_result.response,
-                        stopped_by=turn_result.stopped_by,
-                        stop_detail="",
-                        steps=turn_result.agent_steps,
-                    ),
-                    backend_label=mode_label,
-                )
+                _print_agent_trace(AgentRunResult(response=turn_result.response, stopped_by=turn_result.stopped_by, stop_detail="", steps=turn_result.agent_steps), backend_label=mode_label)
             typer.secho(turn_result.format_turn_stats(), fg=typer.colors.CYAN)
-        except LLMError as err:
-            print()
-            typer.secho(f"Error: {err}", fg=typer.colors.RED, err=True)
+    finally:
+        if isinstance(tool_backend, MCPToolRouter):
+            tool_backend.close()
 
 
 @app.command("eval-rag")
@@ -518,32 +368,16 @@ def eval_rag_command(
 ) -> None:
     """Run the 40-question RAG golden benchmark and print the 6-step ablation table."""
     cfg = DeskConfig.from_env(provider_override=provider, model_override=model)
-    client = DeskLLMClient(config=cfg, max_attempts=3, base_backoff_seconds=1.0)
+    client = DeskLLMClient(config=cfg)
+    report = run_rag_ablation(cfg=cfg, gen_client=client, faithfulness_sample_size=faithfulness_sample)
     console = Console()
-
-    def _on_step(row: AblationRow) -> None:
-        typer.echo(
-            f"  [Done] {row.step_name:<42} -> Recall@5={row.recall_at_5:.3f} | "
-            f"MRR@5={row.mrr_at_5:.3f} | Faithfulness={row.faithfulness:.3f}"
-        )
-
-    report = run_rag_ablation(
-        cfg=cfg, gen_client=client, faithfulness_sample_size=faithfulness_sample, on_step_done=_on_step
-    )
-    ab_table = Table(title="Challenge 5 — RAG Retrieval & Faithfulness Ablation (40 Golden Questions)")
-    ab_table.add_column("Pipeline Stage", style="bold")
-    ab_table.add_column("Recall@5", justify="right", style="cyan")
-    ab_table.add_column("MRR@5", justify="right", style="green")
-    ab_table.add_column("Faithfulness", justify="right", style="magenta")
-    ab_table.add_column("Hallucination-Free", justify="right")
+    ab_table = Table(title="Challenge 5 — RAG Ablation")
+    ab_table.add_column("Pipeline Stage")
+    ab_table.add_column("Recall@5", justify="right")
+    ab_table.add_column("MRR@5", justify="right")
+    ab_table.add_column("Faithfulness", justify="right")
     for r in report["ablation"]:
-        ab_table.add_row(
-            r["step_name"],
-            f"{r['recall_at_5']:.3f}",
-            f"{r['mrr_at_5']:.3f}",
-            f"{r['faithfulness']:.3f}",
-            f"{r['hallucination_free_pct']:.1f}%",
-        )
+        ab_table.add_row(r["step_name"], f"{r['recall_at_5']:.3f}", f"{r['mrr_at_5']:.3f}", f"{r['faithfulness']:.3f}")
     console.print(ab_table)
 
 
@@ -555,65 +389,25 @@ def extract_emails_command(
 ) -> None:
     """Batch-extract structured OrderRequest records from all 30 customer emails."""
     cfg = DeskConfig.from_env(provider_override=provider, model_override=model)
-    client = DeskLLMClient(config=cfg, max_attempts=3, base_backoff_seconds=1.0)
-
+    client = DeskLLMClient(config=cfg)
     if verify_repair_gate:
-        sample_email = (cfg.data_dir / "emails" / "email_01.txt").read_text(encoding="utf-8")
-        repaired = extract_email_with_repair(
-            client=client, file_name="email_01.txt", email_text=sample_email, max_repairs=2, simulate_corrupt_attempts=1
-        )
-        quarantined = extract_email_with_repair(
-            client=client, file_name="corrupt_email.txt", email_text=sample_email, max_repairs=2, simulate_corrupt_attempts=3
-        )
-        typer.secho(
-            f"[Repair Gate Check] 1-fault recovery -> status={repaired.status} (repairs_used={repaired.repairs_used}) | "
-            f"3-fault exhaustion -> status={quarantined.status} (attempts={quarantined.attempts_used})",
-            fg=typer.colors.YELLOW,
-        )
+        sample = (cfg.data_dir / "emails" / "email_01.txt").read_text(encoding="utf-8")
+        r1 = extract_email_with_repair(client=client, file_name="email_01.txt", email_text=sample, simulate_corrupt_attempts=1)
+        r3 = extract_email_with_repair(client=client, file_name="corrupt.txt", email_text=sample, simulate_corrupt_attempts=3)
+        typer.echo(f"1-fault={r1.status} | 3-fault={r3.status}")
         return
-
-    def _progress(idx: int, total: int, outcome: ExtractionResult) -> None:
-        intents_str = ",".join(outcome.order_request.intents) if outcome.order_request else "NEEDS_REVIEW"
-        typer.echo(f"[{idx:02d}/{total:02d}] {outcome.file_name} -> {outcome.status.upper()} (intents={intents_str})")
-
-    summary = run_batch_extraction(client=client, data_dir=cfg.data_dir, on_progress=_progress)
-    typer.secho(
-        f"Batch Complete: {summary['valid_count']}/{summary['total_emails']} valid | "
-        f"{summary['needs_review_count']} needs_review | est_cost=${summary['total_cost_usd']:.6f}",
-        fg=typer.colors.CYAN,
-    )
+    summary = run_batch_extraction(client=client, data_dir=cfg.data_dir)
+    typer.echo(f"Valid={summary['valid_count']}/{summary['total_emails']} | NeedsReview={summary['needs_review_count']}")
 
 
 @app.command("eval-emails")
-def eval_emails_command(
-    provider: Annotated[str | None, typer.Option("--provider", "-p")] = None,
-    model: Annotated[str | None, typer.Option("--model", "-m")] = None,
-    refresh: Annotated[bool, typer.Option("--refresh")] = False,
-) -> None:
+def eval_emails_command(refresh: Annotated[bool, typer.Option("--refresh")] = False) -> None:
     """Score extracted OrderRequest fields against the 15 hand-labeled gold emails."""
-    cfg = DeskConfig.from_env(provider_override=provider, model_override=model)
-    results_path = cfg.data_dir / "output" / "results.jsonl"
-    if refresh or not results_path.exists():
-        client = DeskLLMClient(config=cfg, max_attempts=3, base_backoff_seconds=1.0)
-        run_batch_extraction(client=client, data_dir=cfg.data_dir)
-
+    cfg = DeskConfig.from_env()
+    if refresh or not (cfg.data_dir / "output" / "results.jsonl").exists():
+        run_batch_extraction(client=DeskLLMClient(config=cfg), data_dir=cfg.data_dir)
     report = evaluate_extractions(data_dir=cfg.data_dir)
-    console = Console()
-    table = Table(title="Challenge 3 — Field-Level Email Extraction Accuracy (15 Gold Emails)")
-    table.add_column("Schema Field", style="bold")
-    table.add_column("Passed", justify="right")
-    table.add_column("Total", justify="right")
-    table.add_column("Accuracy", justify="right", style="cyan")
-    for fname, stats in report["field_accuracy"].items():
-        table.add_row(fname, str(stats["correct"]), str(stats["total"]), f"{stats['accuracy_pct']:.1f}%")
-    table.add_section()
-    table.add_row(
-        "OVERALL MICRO ACCURACY",
-        str(report["total_checks_passed"]),
-        str(report["total_checks"]),
-        f"{report['overall_field_accuracy_pct']:.2f}%",
-    )
-    console.print(table)
+    typer.echo(f"Overall Micro Accuracy: {report['overall_field_accuracy_pct']:.2f}%")
 
 
 if __name__ == "__main__":

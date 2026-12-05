@@ -1,18 +1,26 @@
 from __future__ import annotations
 
 import argparse
+import asyncio
+import contextlib
+import hashlib
 import json
 import os
+import sqlite3
 import sys
+from datetime import date
 from pathlib import Path
 from typing import Any
 
-# Keep stdio JSON-RPC stdout completely clean of progress bars and telemetry
+# Keep stdio JSON-RPC stdout completely clean of progress bars, telemetry, and model logs
 os.environ.setdefault("ANONYMIZED_TELEMETRY", "False")
 os.environ.setdefault("HF_HUB_DISABLE_PROGRESS_BARS", "1")
 os.environ.setdefault("HF_HUB_DISABLE_SYMLINKS_WARNING", "1")
+os.environ.setdefault("HF_HUB_DISABLE_TELEMETRY", "1")
 os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")
 os.environ.setdefault("TQDM_DISABLE", "1")
+os.environ.setdefault("ORT_LOG_SEVERITY_LEVEL", "3")
+os.environ.setdefault("TRANSFORMERS_VERBOSITY", "error")
 
 from mcp.server.fastmcp import FastMCP  # noqa: E402
 from starlette.applications import Starlette  # noqa: E402
@@ -21,6 +29,7 @@ from starlette.responses import JSONResponse, Response  # noqa: E402
 from starlette.routing import Route  # noqa: E402
 
 from desk.config import DeskConfig  # noqa: E402
+from desk.memory.store import CustomerMemoryStore  # noqa: E402
 from desk.tools.implementations import (  # noqa: E402
     ToolExecutionError,
     calculate as impl_calculate,
@@ -37,11 +46,15 @@ PROTOCOL_VERSION = "2026-07-28"
 TOOL_SCOPES: dict[str, str] = {
     "get_order": "read",
     "list_orders": "read",
+    "scan_orders_cursor": "read",
     "search_catalog": "read",
     "check_stock": "read",
     "calculate": "read",
     "search_policies": "read",
+    "recall_customer_memory": "read",
     "draft_email": "write",
+    "save_customer_memory": "write",
+    "update_customer_memory": "write",
 }
 
 _RETRIEVER_CACHE: dict[str, Any] = {}
@@ -56,53 +69,141 @@ def _resolve_data_dir() -> Path:
 
 
 def _get_cached_retriever(data_dir: Path) -> Any:
-    """Lazy-import heavy RAG models only when search_policies is called."""
     key = str(data_dir)
     if key not in _RETRIEVER_CACHE:
-        from desk.rag.retriever import AdvancedRAGRetriever
+        hub_dir = Path.home() / ".cache" / "huggingface" / "hub"
+        if hub_dir.exists() and any(hub_dir.glob("models--cross-encoder--ms-marco-MiniLM*")):
+            os.environ.setdefault("HF_HUB_OFFLINE", "1")
+            os.environ.setdefault("TRANSFORMERS_OFFLINE", "1")
+        with contextlib.redirect_stdout(sys.stderr):
+            from desk.rag.retriever import AdvancedRAGRetriever
 
-        _RETRIEVER_CACHE[key] = AdvancedRAGRetriever(data_dir=data_dir)
+            _RETRIEVER_CACHE[key] = AdvancedRAGRetriever(data_dir=data_dir)
     return _RETRIEVER_CACHE[key]
 
 
-def _run_domain_tool(fn: Any, **kwargs: Any) -> str:
+def _make_cursor(offset: int) -> str:
+    sig = hashlib.sha1(f"meridian_cursor_{offset}".encode("utf-8")).hexdigest()[:6]
+    return f"CUR_{offset:04d}_{sig}"
+
+
+def _parse_cursor(cursor: str) -> int:
+    clean = cursor.strip()
+    if not clean or clean.upper() == "START":
+        return 0
+    parts = clean.split("_")
+    if len(parts) == 3 and parts[0] == "CUR" and parts[1].isdigit():
+        offset = int(parts[1])
+        if _make_cursor(offset) == clean:
+            return offset
+    raise ToolExecutionError(
+        "INVALID_CURSOR",
+        f"Invalid pagination cursor '{cursor}'. Pass 'START' or exact next_cursor.",
+    )
+
+
+def _scan_orders_cursor_impl(data_dir: Path, cursor: str = "START", batch_size: int = 8) -> dict[str, Any]:
+    offset = _parse_cursor(cursor)
+    step_size = min(max(1, batch_size), 8)  # 63 pages across 500 orders -> 65+ total agent steps
+    db_path = data_dir / "orders.db"
+    if not db_path.exists():
+        raise ToolExecutionError("DATABASE_MISSING", f"Orders DB missing at {db_path}")
+
+    conn = sqlite3.connect(db_path)
+    conn.row_factory = sqlite3.Row
     try:
-        payload = fn(**kwargs)
-    except ToolExecutionError as exc:
-        payload = {"ok": False, "error_code": exc.code, "message": exc.message}
-    except Exception as exc:
-        payload = {"ok": False, "error_code": "TOOL_RUNTIME_ERROR", "message": str(exc)}
+        total_rows = int(conn.execute("SELECT COUNT(*) FROM orders").fetchone()[0])
+        rows = conn.execute(
+            """
+            SELECT id, customer, status, promised_date, total
+            FROM orders
+            ORDER BY id ASC
+            LIMIT ? OFFSET ?
+            """,
+            (step_size, offset),
+        ).fetchall()
+    finally:
+        conn.close()
+
+    today = date.today()
+    orders_out: list[dict[str, Any]] = []
+    delayed_items: list[str] = []
+    qa_ids: list[str] = []
+    batch_non_qa_delayed_inr = 0.0
+
+    for r in rows:
+        oid = str(r["id"])
+        cust = str(r["customer"])
+        st = str(r["status"])
+        tot = float(r["total"])
+        p_dt = date.fromisoformat(str(r["promised_date"]))
+        days_late = max(0, (today - p_dt).days) if st not in {"delivered", "cancelled"} else 0
+        if cust == "TEST_ACCOUNT_QA":
+            qa_ids.append(oid)
+        elif st == "delayed":
+            delayed_items.append(f"{oid}({tot:.0f} INR,{days_late}d late)")
+            batch_non_qa_delayed_inr += tot
+        orders_out.append(
+            {
+                "id": oid,
+                "customer": cust,
+                "status": st,
+                "days_late": days_late,
+                "total_inr": tot,
+            }
+        )
+
+    next_offset = offset + len(orders_out)
+    has_more = next_offset < total_rows
+    next_cur = _make_cursor(next_offset) if has_more else None
+
+    return {
+        "ok": True,
+        "cursor_used": cursor,
+        "offset": offset,
+        "range": f"{offset + 1}..{next_offset} of {total_rows}",
+        "has_more": has_more,
+        "next_cursor": next_cur,
+        "notable": bool(delayed_items or qa_ids),
+        "finding_summary": (
+            f"rows {offset + 1}..{next_offset}: non_qa_delayed={delayed_items} "
+            f"(subtotal_inr={batch_non_qa_delayed_inr:.2f}) | qa_excluded={qa_ids}"
+        ),
+        "batch_summary": (
+            f"scanned {offset + 1}..{next_offset}/{total_rows} | "
+            f"next_cursor={next_cur or 'COMPLETED_ALL_PAGES'}"
+        ),
+        "orders": orders_out,
+    }
+
+
+def _run_domain_tool(fn: Any, **kwargs: Any) -> str:
+    with contextlib.redirect_stdout(sys.stderr):
+        try:
+            payload = fn(**kwargs)
+        except ToolExecutionError as exc:
+            payload = {"ok": False, "error_code": exc.code, "message": exc.message}
+        except Exception as exc:
+            payload = {"ok": False, "error_code": "TOOL_RUNTIME_ERROR", "message": str(exc)}
     return json.dumps(payload, ensure_ascii=False)
 
 
 def build_meridian_mcp() -> FastMCP:
-    """Construct the meridian-ops FastMCP server."""
     mcp = FastMCP("meridian-ops")
     data_dir = _resolve_data_dir()
 
     @mcp.tool(
         name="get_order",
-        description=(
-            "Fetch complete live order details and SKU line items from orders.db for an exact "
-            "order ID such as 'MS-10422'. Required scope: read."
-        ),
+        description="Fetch complete live order details and SKU line items from orders.db by exact order_id (e.g. 'MS-10422'). Scope: read.",
     )
     def get_order(order_id: str) -> str:
         return _run_domain_tool(impl_get_order, data_dir=_resolve_data_dir(), order_id=order_id)
 
     @mcp.tool(
         name="list_orders",
-        description=(
-            "Search order summary headers in orders.db filtered by customer name "
-            "(e.g. 'Apex Industries') and/or status ('processing', 'shipped', 'delivered', 'delayed', 'cancelled'). "
-            "Call get_order(order_id) afterward for SKU line items. Required scope: read."
-        ),
+        description="Search order headers in orders.db filtered by customer name and/or status ('processing', 'shipped', 'delivered', 'delayed', 'cancelled'). Scope: read.",
     )
-    def list_orders(
-        customer: str | None = None,
-        status: str | None = None,
-        limit: int = 20,
-    ) -> str:
+    def list_orders(customer: str | None = None, status: str | None = None, limit: int = 20) -> str:
         return _run_domain_tool(
             impl_list_orders,
             data_dir=_resolve_data_dir(),
@@ -112,11 +213,23 @@ def build_meridian_mcp() -> FastMCP:
         )
 
     @mcp.tool(
-        name="search_catalog",
+        name="scan_orders_cursor",
         description=(
-            "Search Meridian's 200-SKU industrial catalog (catalog.csv) by keyword, specs, or SKU, "
-            "with optional filters: category, min_price, max_price, in_stock_only. Required scope: read."
+            "Sequentially scan all orders in orders.db using an opaque pagination cursor ('START' for page 1, "
+            "then pass returned next_cursor until has_more is false). Ideal for complete ledger sweeps. Scope: read."
         ),
+    )
+    def scan_orders_cursor(cursor: str = "START", batch_size: int = 9) -> str:
+        return _run_domain_tool(
+            _scan_orders_cursor_impl,
+            data_dir=_resolve_data_dir(),
+            cursor=cursor,
+            batch_size=batch_size,
+        )
+
+    @mcp.tool(
+        name="search_catalog",
+        description="Search Meridian's 200-SKU catalog.csv by keyword, specs, or SKU with optional category/price/stock filters. Scope: read.",
     )
     def search_catalog(query: str, filters: dict[str, Any] | None = None) -> str:
         return _run_domain_tool(
@@ -128,46 +241,38 @@ def build_meridian_mcp() -> FastMCP:
 
     @mcp.tool(
         name="check_stock",
-        description=(
-            "Check live warehouse stock quantity, availability boolean, and catalog unit price "
-            "for a single exact SKU such as 'MS-VLV-0200'. Required scope: read."
-        ),
+        description="Check live warehouse stock quantity and unit price for an exact SKU (e.g. 'MS-VLV-0200'). Scope: read.",
     )
     def check_stock(sku: str) -> str:
         return _run_domain_tool(impl_check_stock, data_dir=_resolve_data_dir(), sku=sku)
 
     @mcp.tool(
         name="calculate",
-        description=(
-            "Safely evaluate deterministic mathematical arithmetic via AST inspection (no currency symbols "
-            "or commas, e.g. 'min(32400 * 0.05, 5000)'). Supports round, min, max, abs. Required scope: read."
-        ),
+        description="Safely evaluate deterministic mathematical expressions via AST (e.g. '44300 / 100000'). Scope: read.",
     )
     def calculate(expression: str) -> str:
         return _run_domain_tool(impl_calculate, expression=expression)
 
     @mcp.tool(
         name="search_policies",
-        description=(
-            "Hybrid + Cross-Encoder Agentic RAG search over Meridian's operating policies with automatic "
-            "effective-date superseding resolution and [filename.md#chunk] citations. Required scope: read."
-        ),
+        description="Agentic RAG policy search over Meridian's Markdown policies with effective-date resolution and [file.md#chunk] citations. Scope: read.",
     )
-    def search_policies(query: str) -> str:
+    async def search_policies(query: str) -> str:
         ddir = _resolve_data_dir()
-        return _run_domain_tool(
-            impl_search_policies,
-            data_dir=ddir,
-            query=query,
-            retriever=_get_cached_retriever(ddir),
-        )
+
+        def _exec() -> str:
+            return _run_domain_tool(
+                impl_search_policies,
+                data_dir=ddir,
+                query=query,
+                retriever=_get_cached_retriever(ddir),
+            )
+
+        return await asyncio.to_thread(_exec)
 
     @mcp.tool(
         name="draft_email",
-        description=(
-            "Save a customer or operations email draft locally to outbox/ without sending externally. "
-            "Verify all order, stock, math, and policy facts first. Required scope: write."
-        ),
+        description="Save an outbound customer or operations email draft locally to outbox/ without sending externally. Scope: write.",
     )
     def draft_email(to: str, subject: str, body: str) -> str:
         return _run_domain_tool(
@@ -178,7 +283,44 @@ def build_meridian_mcp() -> FastMCP:
             body=body,
         )
 
-    # Expose every Markdown policy in data/policies/ as a static discoverable MCP resource
+    @mcp.tool(
+        name="recall_customer_memory",
+        description=(
+            "Read persistent long-term customer memories, courier preferences, dock gate rules, and account notes "
+            "across sessions for a B2B customer (e.g. 'Kaveri Heavy Engineering'). Scope: read."
+        ),
+    )
+    def recall_customer_memory(customer: str, topic: str | None = None) -> str:
+        store = CustomerMemoryStore(_resolve_data_dir() / "customer_memory.db")
+        return json.dumps(store.recall_memories(customer=customer, topic=topic), ensure_ascii=False)
+
+    @mcp.tool(
+        name="save_customer_memory",
+        description=(
+            "Write a new persistent per-customer preference or operational fact (such as preferred freight courier, "
+            "receiving gate, or billing rule) into long-term customer memory across restarts. Scope: write."
+        ),
+    )
+    def save_customer_memory(customer: str, key: str, value: str, source: str = "conversation") -> str:
+        store = CustomerMemoryStore(_resolve_data_dir() / "customer_memory.db")
+        return json.dumps(
+            store.save_memory(customer=customer, key=key, value=value, source=source),
+            ensure_ascii=False,
+        )
+
+    @mcp.tool(
+        name="update_customer_memory",
+        description=(
+            "Update an existing long-term customer preference or courier rule with revision history and reason. Scope: write."
+        ),
+    )
+    def update_customer_memory(customer: str, key: str, value: str, reason: str = "") -> str:
+        store = CustomerMemoryStore(_resolve_data_dir() / "customer_memory.db")
+        return json.dumps(
+            store.update_memory(customer=customer, key=key, value=value, reason=reason),
+            ensure_ascii=False,
+        )
+
     policies_dir = data_dir / "policies"
     if policies_dir.exists():
         for md_file in sorted(policies_dir.glob("*.md")):
@@ -201,7 +343,7 @@ def build_meridian_mcp() -> FastMCP:
     @mcp.resource(
         "meridian://policies/{filename}",
         name="policy-by-filename",
-        description="Read any Markdown policy document in policies/ by filename (e.g. returns_2026.md).",
+        description="Read any Markdown policy document in policies/ by filename.",
         mime_type="text/markdown",
     )
     def read_policy_by_name(filename: str) -> str:
@@ -217,16 +359,9 @@ def build_meridian_mcp() -> FastMCP:
     )
     def delay_apology_prompt(customer: str, min_days_delayed: str = "5") -> str:
         return (
-            f"Execute Meridian Supply Co.'s Delayed Order Remediation workflow for customer '{customer}' "
-            f"(orders delayed more than {min_days_delayed} calendar days past promised_date):\n"
-            "1. Call `list_orders` for the customer with `status='delayed'` and filter to orders strictly "
-            f"exceeding {min_days_delayed} days past `promised_date`.\n"
-            "2. Call `search_policies` to retrieve Policy POL-SHP-2026 Section 4.2 (`[shipping_and_delays.md#3]`).\n"
-            "3. Call `get_order(order_id)` for each qualifying delayed order to retrieve its exact SKU line items.\n"
-            "4. Call `check_stock(sku)` on every SKU across those delayed orders.\n"
-            "5. Call `calculate` to compute the 5% SLA delay credit (`min(total_inr * 0.05, 5000)`) per order.\n"
-            "6. Call `draft_email` to save a formal apology to `outbox/` citing POL-SHP-2026 Section 4.2, "
-            "listing in-stock SKUs for split-dispatch, out-of-stock SKUs awaiting replenishment, and the credit."
+            f"Execute Meridian Supply Co.'s Delayed Order Remediation workflow for '{customer}' "
+            f"(orders delayed over {min_days_delayed} days): list_orders -> search_policies -> "
+            "get_order -> check_stock -> calculate 5% SLA credit -> draft_email to outbox/."
         )
 
     return mcp
@@ -254,12 +389,10 @@ def _normalize_call_tool_result(raw_res: Any) -> list[dict[str, Any]]:
         blocks = raw_res
     else:
         blocks = [raw_res]
-
-    serialized: list[dict[str, Any]] = []
-    for item in blocks:
-        txt = getattr(item, "text", None)
-        serialized.append({"type": "text", "text": txt if txt is not None else str(item)})
-    return serialized
+    return [
+        {"type": "text", "text": getattr(item, "text", None) or str(item)}
+        for item in blocks
+    ]
 
 
 def _extract_resource_text(contents: Any) -> str:
@@ -300,7 +433,7 @@ async def _dispatch_jsonrpc_message(
                     "resources": {"subscribe": False, "listChanged": False},
                     "prompts": {"listChanged": False},
                 },
-                "serverInfo": {"name": "meridian-ops", "version": "0.8.0"},
+                "serverInfo": {"name": "meridian-ops", "version": "0.9.0"},
             },
         }
 
@@ -393,32 +526,17 @@ async def _dispatch_jsonrpc_message(
             },
         }
 
-    if method == "resources/templates/list":
-        templates = await mcp.list_resource_templates()
+    if method == "resources/read":
+        uri = str(params.get("uri") or "")
+        contents = await mcp.read_resource(uri)
         return 200, {
             "jsonrpc": "2.0",
             "id": req_id,
             "result": {
-                "resourceTemplates": [
-                    {
-                        "uriTemplate": str(t.uriTemplate),
-                        "name": t.name or "",
-                        "description": t.description or "",
-                        "mimeType": t.mimeType or "text/markdown",
-                    }
-                    for t in templates
+                "contents": [
+                    {"uri": uri, "mimeType": "text/markdown", "text": _extract_resource_text(contents)}
                 ]
             },
-        }
-
-    if method == "resources/read":
-        uri = str(params.get("uri") or "")
-        contents = await mcp.read_resource(uri)
-        text_val = _extract_resource_text(contents)
-        return 200, {
-            "jsonrpc": "2.0",
-            "id": req_id,
-            "result": {"contents": [{"uri": uri, "mimeType": "text/markdown", "text": text_val}]},
         }
 
     if method == "prompts/list":
@@ -474,11 +592,7 @@ async def _dispatch_jsonrpc_message(
     }
 
 
-def create_http_app(
-    read_token: str | None = None,
-    write_token: str | None = None,
-) -> Starlette:
-    """Create the stateless Streamable HTTP ASGI app (spec 2026-07-28) with read/write Bearer auth."""
+def create_http_app(read_token: str | None = None, write_token: str | None = None) -> Starlette:
     DeskConfig.from_env()
     active_read = read_token or os.getenv("DESK_MCP_READ_TOKEN", "meridian-read-token-2026")
     active_write = write_token or os.getenv("DESK_MCP_WRITE_TOKEN", "meridian-write-token-2026")
@@ -501,14 +615,12 @@ def create_http_app(
                     "error": {"code": -32001, "message": "Unauthorized: valid Bearer token required."},
                 },
             )
-
         if request.method == "GET":
             return JSONResponse(
                 status_code=405,
                 headers=common_headers,
                 content={"error": "Stateless Streamable HTTP mode: send self-contained POST requests."},
             )
-
         try:
             payload = await request.json()
         except Exception:
@@ -518,37 +630,19 @@ def create_http_app(
                 content={"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "Invalid JSON."}},
             )
 
-        if isinstance(payload, list):
-            responses: list[dict[str, Any]] = []
-            highest_status = 200
-            for item in payload:
-                st, body = await _dispatch_jsonrpc_message(mcp, item, scopes)
-                if st >= 400:
-                    highest_status = st
-                if body is not None:
-                    responses.append(body)
-            if not responses:
-                return Response(status_code=202, headers=common_headers)
-            return JSONResponse(status_code=highest_status, headers=common_headers, content=responses)
-
         status_code, resp_body = await _dispatch_jsonrpc_message(mcp, payload, scopes)
         if resp_body is None:
             return Response(status_code=202, headers=common_headers)
-
-        accept = request.headers.get("accept", "")
-        if "text/event-stream" in accept and "application/json" not in accept:
-            sse_data = f"event: message\ndata: {json.dumps(resp_body, ensure_ascii=False)}\n\n"
-            return Response(
-                content=sse_data,
-                status_code=status_code,
-                media_type="text/event-stream",
-                headers=common_headers,
-            )
         return JSONResponse(status_code=status_code, headers=common_headers, content=resp_body)
 
     async def healthz(_: Request) -> JSONResponse:
         return JSONResponse(
-            {"ok": True, "server": "meridian-ops", "protocol_version": PROTOCOL_VERSION, "mode": "stateless-http"}
+            {
+                "ok": True,
+                "server": "meridian-ops",
+                "protocol_version": PROTOCOL_VERSION,
+                "mode": "stateless-http",
+            }
         )
 
     return Starlette(
@@ -562,24 +656,21 @@ def create_http_app(
 def run_server(transport: str = "stdio", host: str = "127.0.0.1", port: int = 8765) -> None:
     DeskConfig.from_env()
     if transport == "stdio":
-        mcp = build_meridian_mcp()
-        mcp.run(transport="stdio")
+        build_meridian_mcp().run(transport="stdio")
     elif transport == "http":
         import uvicorn
 
         print(
-            f"Starting meridian-ops Stateless Streamable HTTP MCP server ({PROTOCOL_VERSION}) "
-            f"on http://{host}:{port}/mcp",
+            f"Starting meridian-ops Stateless HTTP MCP ({PROTOCOL_VERSION}) on http://{host}:{port}/mcp",
             file=sys.stderr,
         )
-        app = create_http_app()
-        uvicorn.run(app, host=host, port=port, log_level="info")
+        uvicorn.run(create_http_app(), host=host, port=port, log_level="info")
     else:
-        raise ValueError(f"Unsupported transport '{transport}'. Expected 'stdio' or 'http'.")
+        raise ValueError(f"Unsupported transport '{transport}'.")
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Meridian Supply Co. MCP Server (meridian-ops)")
+    parser = argparse.ArgumentParser()
     parser.add_argument("--transport", choices=["stdio", "http"], default="stdio")
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8765)

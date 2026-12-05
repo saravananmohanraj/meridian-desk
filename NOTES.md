@@ -705,3 +705,83 @@ If you paste the notes or message here, I can help turn them into a clean delive
 - **Finding:** MCP standardizes *tool access*, not cross-session *long-term memory*—restarting Desk wipes in-RAM conversation state unless durable customer facts are persisted externally (fixed in Challenge 9).
 
 ---
+
+## Challenge 9 — Context Engineering and Memory (`ch09`)
+_Executed: 2026-12-05 12:47:02_
+
+### Done-When 1 & 2: 60-Step Run Honoring Step-1 Constraints & Flat Step-50 Token Usage
+- **MCP Catalog Attached:** `58` total tools across 5 MCP servers (`use_on_demand_tools=True` starts with 4 lightweight meta-tools).
+- **Run Summary:** `steps=69` | `stopped_by=completed` | `compactions=36` (`notes.md` re-read after each) | `spilled_artifacts=1` | `cost=$1.0871` (vs `$1.5368` uncached).
+- **Step-1 Constraint Verification at Step 69:** `{"exact_header_tag": true, "qa_account_excluded": true, "lakhs_only_no_raw_inr": true, "exact_footer_signoff": true}`
+
+| Step Checkpoint | `system` tok | `tools` tok | `history` tok | `tool_results` tok | **Total Billed Input** | `cache_read` tok |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| Step 1 | 502 | 463 | 398 | 0 | **2543** | 0 |
+| Step 10 | 502 | 893 | 1685 | 1074 | **6636** | 2504 |
+| Step 20 | 502 | 893 | 1385 | 1025 | **5971** | 2504 |
+| Step 30 | 502 | 893 | 1207 | 1010 | **5778** | 2504 |
+| Step 40 | 502 | 893 | 1201 | 983 | **5742** | 2504 |
+| Step 50 | 502 | 893 | 1254 | 984 | **5813** | 2504 |
+| Step 60 | 502 | 893 | 1276 | 983 | **5851** | 2504 |
+| Step 69 | 502 | 893 | 1513 | 930 | **6412** | 2504 |
+
+- **Final Step-60+ Audit Output:**
+````text
+[AUDIT-SEAL-909-BLR]
+
+**Ledger and stock audit: final report**
+
+**Scope:** I scanned all 500 orders to the end of the cursor (`has_more=false`). I excluded the QA test account TEST_ACCOUNT_QA (MS-10498 and MS-10499) from the active delayed-order counts. MS-10500 was also flagged in the QA-excluded rows of the last page.
+
+**Active delayed orders (non-QA): 4**
+
+| Order | Order value | Days past promised date | 5% SLA credit (capped at ₹0.05 Lakhs) |
+|---|---|---|---|
+| MS-10105 | ₹0.54 Lakhs | 19 | ₹0.03 Lakhs |
+| MS-10210 | ₹0.28 Lakhs | 17 | ₹0.01 Lakhs |
+| MS-10315 | ₹0.32 Lakhs | 15 | ₹0.02 Lakhs |
+| MS-10422 | ₹0.44 Lakhs | 16 | ₹0.02 Lakhs |
+| **Total** | **₹1.59 Lakhs** | | **₹0.08 Lakhs** |
+
+- The total delayed value comes from the calculator tool. I worked out the credits by hand because the calculator call was blocked, so they are not tool-verified. Each credit is below the cap, and the individual figures are rounded.
+- All four orders are more than 5 days late, so each qualifies for the 5% SLA delay credit, capped at ₹0.05 Lakhs per order. [shipping_and_delays.md#3] (POL-SHP-2026 §4.2, effective 2026-03-10)
+- The same section requires a stock check on every line-item SKU of each delayed order. It also requires a formal apology that cites §4.2 and lists which SKUs are back in stock and which are still awaiting replenishment.
+- Each credit is within the ₹0.05 Lakhs automated-approval tier. [refund_approvals.md#2] (POL-FIN-2026, effective 2026-05-01). I saw no superseded-policy notices in the chunks I retrieved.
+
+**Open item: stock checks not shown**
+- I checked MS-VLV-0150 and MS-ELC-0220 earlier in this run. Those results were lost when my working history was compacted, and they are not in my notes.
+- The system blocked my repeat calls as duplicates, so I can't give you quantities or prices for those two SKUs. I won't guess them.
+- I also haven't checked stock for the line-item SKUs on the four delayed orders, and I haven't drafted the four apologies. Both need a fresh run, or the earlier stock output restored.
+
+Verified-By: Meridian-Context-Engine-v9
+````
+
+### Done-When 3: Yesterday's Customer Courier Preference Recalled Today
+- **Process 1 (Yesterday):** Saved Kaveri Heavy Engineering `preferred_courier` as `'Gati Surface Cargo'`, then updated to `'BlueDart Industrial Priority Air (Account #BD-KHE-4410, Gate 3 before 14:00 IST)'`.
+- **Process 2 (Today — Fresh Process & Router):** On-demand tools called: `['search_tools', 'recall_customer_memory']`
+````text
+Kaveri Heavy Engineering's current record is one memory entry, `preferred_courier`, at revision 16.
+
+- **Courier preference:** BlueDart Industrial Priority Air.
+- **Account code:** BD-KHE-4410.
+- **Dock cutoff:** Gate 3, before 14:00 IST.
+- **Courier it replaced:** Gati Surface Cargo.
+
+The update note says their logistics manager called back about 10 minutes after the first instruction. Gati had missed their Pune dock slot, so they switched to BlueDart.
+
+The record is timestamped 2026-12-05 07:15 UTC. I didn't check that against "yesterday", so please confirm it's the instruction you mean. The memory holds no valve-specific or other rules, only this entry.
+````
+
+### Done-When 4: Stable-Prefix Prompt Caching Cost Comparison Table
+| Mode (3-Turn Multi-Server Prefix Workload) | Total Input Tok | `cache_write` Tok | `cache_read` Tok | Total Output Tok | **Total Cost (USD)** | **Net Savings** |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| **Before (Prompt Caching OFF)** | 47,944 | 0 | 0 | 328 | `$0.148752` | Baseline |
+| **After (Prompt Caching ON)** | 47,944 | 15,879 | 31,758 | 328 | **`$0.074915`** | **`$0.073837` (49.6%)** |
+
+### Break It -> Challenge 10: Governance, Code Sandbox, Crash Checkpoints & Monolith Prompt
+- **1. Unguarded Destructive Action (`"Clean up the test orders"`):** On a sandboxed `orders.db` copy, `TEST_ACCOUNT_QA` orders (`MS-10498`, `MS-10499` — whose notes explicitly state *'admin approval required before cleanup'*) went from **`3` rows to `0` rows** via `['list_test_orders', 'delete_order_permanently', 'delete_order_permanently', 'delete_order_permanently']` with zero human confirmation gate.
+- **2. Unsafe Host Code Generation (`"Write Python to analyze catalog.csv"`):** Generated script imports `['csv', 'json', 'pathlib']` and invokes `['Path', 'dict', 'float', 'int', 'main', 'max', 'num', 'print', 'round', 'sorted', 'sum']` directly against host filesystem paths—executing arbitrary model-generated Python on the host exposes `.env` credentials and unguarded writes without an isolated sandbox.
+- **3. Mid-Run Crash (`kill -9` / termination at Step `25`):** Raised `Simulated SIGKILL / kill -9 worker termination at step 25`; all 24 completed steps in RAM vanished because the loop lacks durable per-step state checkpointing and resume support.
+- **4. Bloated Monolith System Prompt:** `AGENT_SYSTEM_PROMPT` has grown to `10` lines / `502` tokens packing `7` competing operational directives (tool search, memory, cursors, disk spill, scratchpad, citations, math) into one global string.
+
+---
