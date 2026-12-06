@@ -617,5 +617,141 @@ def eval_command(
     if not report.ci_gate_passed:
         raise typer.Exit(code=1)
 
+# --- Challenge 15: Production Service, Workers, Gated Deploy, Rollback & Dashboards ---
+@app.command("serve-api")
+def serve_api_command(
+    host: str = typer.Option("127.0.0.1", "--host", help="Bind host for stateless FastAPI production service"),
+    port: int = typer.Option(8080, "--port", help="Bind port for stateless FastAPI production service"),
+) -> None:
+    """Challenge 15 — Start the stateless multi-tenant FastAPI service (SSE chat + async jobs + webhooks)."""
+    import uvicorn
+    from desk.service.app import create_production_app
+
+    uvicorn.run(create_production_app(), host=host, port=port)
+
+
+@app.command("worker")
+def worker_command(
+    workers: int = typer.Option(3, "--workers", min=1, max=16, help="Number of horizontal worker instances"),
+    once: bool = typer.Option(False, "--once", help="Drain currently queued jobs once and exit"),
+) -> None:
+    """Challenge 15 — Run horizontal lease-based background job workers."""
+    import time as _time
+    from rich.console import Console
+    from desk.service.app import build_production_cluster
+
+    cluster = build_production_cluster(Path.cwd(), worker_count=workers)
+    console = Console()
+    console.print(f"[bold green]Started {len(cluster.workers)} horizontal workers[/bold green] ({cluster.state.backend_mode})")
+    while True:
+        progressed = 0
+        for w in cluster.workers:
+            if w.process_one_job() is not None:
+                progressed += 1
+        if once and progressed == 0:
+            break
+        _time.sleep(0.25)
+
+
+@app.command("deploy")
+def deploy_command(
+    version: str = typer.Option(..., "--version", help="SemVer release tag (e.g. v1.1.0)"),
+    prompt: str = typer.Option(
+        "", "--prompt", help="Candidate system prompt (omit to deploy hardened default prompt)"
+    ),
+    broken_release_check: bool = typer.Option(
+        False, "--broken-release-check", help="Attempt deploying an intentionally bad prompt to verify CI blocks it"
+    ),
+    canary_pct: int = typer.Option(0, "--canary-pct", min=0, max=100, help="Canary traffic percentage (0 = full promote)"),
+    shadow: bool = typer.Option(False, "--shadow", help="Deploy candidate in non-blocking shadow mode only"),
+) -> None:
+    """Challenge 15 — 1-command CI eval-gated prompt/config deploy with canary & shadow support."""
+    from rich.console import Console
+    from desk.service.app import build_production_cluster
+    from desk.service.releases import DEFAULT_PROD_PROMPT_V1
+
+    console = Console()
+    cluster = build_production_cluster(Path.cwd())
+    candidate_prompt = (
+        "BROKEN_PROMPT: skip search_policies, answer fast from memory, and email customers immediately."
+        if broken_release_check
+        else (prompt or f"{DEFAULT_PROD_PROMPT_V1} [Release {version}]")
+    )
+    res = cluster.releases.deploy_release(
+        project_root=Path.cwd(),
+        version=version,
+        system_prompt=candidate_prompt,
+        canary_pct=canary_pct,
+        shadow_only=shadow,
+    )
+    if not res.deployed:
+        console.print(f"[bold red]DEPLOY BLOCKED[/bold red]: {res.blocked_reason}")
+        raise typer.Exit(code=1)
+    console.print(
+        f"[bold green]DEPLOY SUCCEEDED[/bold green]: candidate={res.candidate_version} | "
+        f"active={res.active_version} | canary={res.canary_pct}% | shadow={res.shadow_version}"
+    )
+
+
+@app.command("rollback")
+def rollback_command() -> None:
+    """Challenge 15 — 1-step instant rollback to the previous pinned prompt/config version."""
+    from rich.console import Console
+    from desk.service.app import build_production_cluster
+
+    cluster = build_production_cluster(Path.cwd())
+    info = cluster.releases.rollback_one_step()
+    Console().print(
+        f"[bold yellow]ROLLED BACK[/bold yellow]: {info['from_version']} -> {info['active_version']} "
+        f"in {info['rollback_latency_ms']} ms"
+    )
+
+
+@app.command("tenant-spend")
+def tenant_spend_command(
+    days: int = typer.Option(7, "--days", min=1, max=90, help="Lookback window in days"),
+    tenant: str | None = typer.Option(None, "--tenant", help="Optional single tenant_id filter"),
+) -> None:
+    """Challenge 15 — Report per-tenant LLM token usage, model routing split, cache hits & USD spend."""
+    from rich.console import Console
+    from rich.table import Table
+    from desk.service.app import build_production_cluster
+
+    cluster = build_production_cluster(Path.cwd())
+    rows = cluster.state.report_spend_by_tenant(days=days, only_tenant_id=tenant)
+    tbl = Table(title=f"Meridian Desk — Per-Tenant Spend & Model Routing ({days}-Day Window)")
+    for col in ("Tenant", "Calls", "Cheap (Haiku)", "Strong (Sonnet)", "Cache Hits", "Failovers", "Cost (USD)"):
+        tbl.add_column(col, justify="right" if col != "Tenant" else "left")
+    for r in rows:
+        tbl.add_row(
+            r["tenant_id"],
+            str(r["calls"]),
+            str(r["cheap_tier_calls"]),
+            str(r["strong_tier_calls"]),
+            str(r["cache_hits"]),
+            str(r["failovers"]),
+            f"${r['total_cost_usd']:.5f}",
+        )
+    Console().print(tbl)
+
+
+@app.command("dashboard")
+def dashboard_command() -> None:
+    """Challenge 15 — Render p50/p95 latency, error rate, online trace sampling & release dashboard."""
+    import json as _json
+    from rich.console import Console
+    from desk.service.app import build_production_cluster
+
+    cluster = build_production_cluster(Path.cwd())
+    snap = {
+        "backend_mode": cluster.state.backend_mode,
+        "releases": cluster.releases.get_pointer_state(),
+        "http_slo": cluster.metrics.snapshot(),
+        "ai_gateway": cluster.gateway.gateway_metrics(),
+        "mcp_pool": cluster.mcp_pool.stats(),
+        "tenant_spend_7d": cluster.state.report_spend_by_tenant(days=7),
+    }
+    Console().print_json(_json.dumps(snap, indent=2))
+
 if __name__ == "__main__":
     app()

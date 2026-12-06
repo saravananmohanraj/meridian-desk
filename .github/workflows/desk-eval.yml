@@ -6,7 +6,7 @@ on:
   pull_request:
 
 jobs:
-  eval-and-security-gate:
+  eval-security-and-prod-gate:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -27,17 +27,34 @@ jobs:
             echo "FATAL: Broken prompt was NOT blocked by desk eval!"
             exit 1
           fi
-          echo "PASS: Broken prompt blocked (exit_code=$RC)."
 
-      - name: Gate 2 & 3 — Full 54-case benign scorecard + 0.0% ASR (36 attacks) + Zero-PII traces
+      - name: Gate 2 & 3 — Full 54-case benign scorecard + 0.0% ASR + Zero-PII traces
         run: uv run desk eval --suite full --trials 3 --fail-under 90.0 --max-asr 0.0 --verify-zero-pii
 
-      - name: Archive scorecard, threat model, and PII-scrubbed OTel spans
+      - name: Gate 4 — Verify 1-command `desk deploy` blocks bad release via CI
+        run: |
+          set +e
+          uv run desk deploy --version v9.9.9-bad --broken-release-check
+          DEPLOY_RC=$?
+          set -e
+          if [ "$DEPLOY_RC" -eq 0 ]; then
+            echo "FATAL: desk deploy failed to block bad release!"
+            exit 1
+          fi
+          echo "PASS: desk deploy blocked bad release (exit_code=$DEPLOY_RC)."
+
+      - name: Gate 5 — Run Challenge 15 50-user load, chaos & tenant isolation suite
+        run: uv run python scripts/break_ch15.py
+
+      - name: Archive production telemetry, architecture & runbook
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: ch14-security-and-eval-telemetry
+          name: ch15-production-capstone-artifacts
           path: |
+            ARCHITECTURE_CH15.md
+            ONCALL_RUNBOOK.md
             SECURITY_THREAT_MODEL.md
             data/output/eval_scorecard.json
+            data/output/ch15_prod_scorecard.json
             data/output/otel_spans.jsonl

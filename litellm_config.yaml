@@ -1,0 +1,41 @@
+model_list:
+  # Tier 1: Cheap/Fast Model for Classification, Extraction & Triage
+  - model_name: meridian-fast
+    litellm_params:
+      model: bedrock/anthropic.claude-haiku-4-5-20251001-v1:0
+      order: 1
+  - model_name: meridian-fast
+    litellm_params:
+      model: anthropic/claude-haiku-4-5-20251001
+      order: 2
+
+  # Tier 2: Strong Model for Multi-Step Planning, Policy Synthesis & Audits
+  - model_name: meridian-strong
+    litellm_params:
+      model: bedrock/global.anthropic.claude-sonnet-5-5
+      order: 1
+  - model_name: meridian-strong
+    litellm_params:
+      model: anthropic/claude-sonnet-5-5
+      order: 2
+  - model_name: meridian-strong
+    litellm_params:
+      model: azure/gpt-4.1
+      order: 3
+
+router_settings:
+  routing_strategy: simple-shuffle
+  enable_pre_call_checks: true
+  num_retries: 2
+  allowed_fails: 1
+  cooldown_time: 30
+  fallbacks:
+    - {"meridian-strong": ["meridian-fast"]}
+
+litellm_settings:
+  cache: true
+  cache_params:
+    type: redis
+    namespace: meridian_tenant_scoped
+  success_callback: ["otel"]
+  failure_callback: ["otel"]

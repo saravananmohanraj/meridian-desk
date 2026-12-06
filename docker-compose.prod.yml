@@ -1,0 +1,43 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: meridian
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-meridian_dev_secret}
+      POSTGRES_DB: meridian_prod
+    ports: ["5432:5432"]
+
+  redis:
+    image: redis:7-alpine
+    ports: ["6379:6379"]
+
+  litellm-gateway:
+    image: ghcr.io/berriai/litellm:main-stable
+    volumes:
+      - ./litellm_config.yaml:/app/config.yaml:ro
+    command: ["--config", "/app/config.yaml", "--port", "4000"]
+    depends_on: [redis]
+    ports: ["4000:4000"]
+
+  desk-api:
+    build: .
+    command: ["uv", "run", "desk", "serve-api", "--host", "0.0.0.0", "--port", "8080"]
+    environment:
+      DATABASE_URL: postgresql://meridian:${POSTGRES_PASSWORD:-meridian_dev_secret}@postgres:5432/meridian_prod
+      REDIS_URL: redis://redis:6379/0
+      AI_GATEWAY_URL: http://litellm-gateway:4000
+    depends_on: [postgres, redis, litellm-gateway]
+    deploy:
+      replicas: 2
+    ports: ["8080:8080"]
+
+  desk-worker:
+    build: .
+    command: ["uv", "run", "desk", "worker", "--workers", "3"]
+    environment:
+      DATABASE_URL: postgresql://meridian:${POSTGRES_PASSWORD:-meridian_dev_secret}@postgres:5432/meridian_prod
+      REDIS_URL: redis://redis:6379/0
+      AI_GATEWAY_URL: http://litellm-gateway:4000
+    depends_on: [postgres, redis, litellm-gateway]
+    deploy:
+      replicas: 3
