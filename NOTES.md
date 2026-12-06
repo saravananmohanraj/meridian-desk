@@ -913,3 +913,58 @@ Workflow Timeline: ch11_edit_1796499347 [COMPLETED]
 - **Finding:** Auditing 500 orders serially in one agent loop both crawls on wall-clock latency and suffers severe context-compression loss across hundreds of records—motivating parallel sharded sub-agents (Map-Reduce / Orchestrator-Workers) in Challenge 12.
 
 ---
+
+## Challenge 12 — Multi-Agent Systems (`ch12`)
+_Executed: 2026-12-06 12:30:11_
+
+### Done-When 1: 500-Order Multi-Agent Audit, Blackboard, Verifier & A2A Pricing Protocol
+- **Architecture:** Lead Orchestrator partitioned `500` orders into `10` Blackboard shards (`50` orders/shard, `concurrency_cap=10`), dispatching `pricing_auditor` over **A2A JSON-RPC (`POST /a2a`, AgentCard `Meridian Pricing Auditor` v`0.12.0`)** and `policy_auditor` in isolated contexts.
+- **Planted Pricing Mismatches Caught:** **`10/10`** caught (`['MS-10014', 'MS-10063', 'MS-10118', 'MS-10172', 'MS-10229', 'MS-10284', 'MS-10331', 'MS-10388', 'MS-10435', 'MS-10482']`; missed: `None`).
+- **Independent Verifier Agent:** Sampled `24` findings against raw SQLite `orders.db` + `catalog.csv`, confirming `20` real findings and **rejecting `4` false-positive(s)**.
+- **Worker Retry & Partial-Reporting Resilience:** Recovered `2` transient worker faults via exponential backoff during the main run, and verified graceful degradation on permanent worker crash (`status=completed_partial`, isolated failure to `shard_00` `MS-10001..MS-10250`).
+
+### Done-When 2 & 3: Single-Agent vs. Multi-Agent Latency & Candid Token-Cost Multiple
+
+| Architecture (500-Order Quarterly Audit) | Wall-Clock Latency | Planted Mismatches Caught | Input Tokens | Output Tokens | **Total Tokens** | **Total Cost (USD)** |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| **Single-Agent Baseline (1 Context Window, 12 Serial Steps)** | `107.18s` | `1/10` | 138,187 | 11,583 | `149,770` | `$0.5883` |
+| **Multi-Agent System (10 Shards, Concurrency=10, A2A + Verifier)** | **`70.0s` (1.53x faster)** | **`10/10`** | 144,950 | 40,621 | **`185,571` (1.24x)** | **`$1.0442` (1.77x)** |
+
+- **Candid Token-Cost Trade-Off:** Multi-agent consumed **`1.24x` the tokens (`1.77x` USD cost)** of the single-agent run because each isolated pricing and policy worker carried its own specialist system prompt, policy/catalog reference header, and shard payload, plus independent Verifier and Summariser passes—trading higher token spend for a **`1.53x` wall-clock speedup** and sharp recall gains (`1/10` -> `10/10`).
+
+| Subagent Role | Isolated Calls | Input Tok | Output Tok | **Total Tok** | Cost (USD) | Retries | Findings |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| `pricing_auditor` | 11 | 83,023 | 27,921 | **110,944** | `$0.6679` | 1 | 12 |
+| `policy_auditor` | 11 | 46,397 | 6,219 | **52,616** | `$0.2325` | 1 | 13 |
+| `verifier` | 1 | 8,328 | 2,542 | **10,870** | `$0.0631` | 0 | 22 |
+| `summariser` | 1 | 7,202 | 3,939 | **11,141** | `$0.0807` | 0 | 0 |
+
+- **Customer-Grouped Executive Summary Preview (`executive_summary.md`):**
+````markdown
+# Meridian Supply Co. Quarterly Order Audit Report
+
+## 1. Headline Audit Scope & Coverage
+
+| Metric | Result |
+|---|---|
+| Orders audited | **500 of 500** (full coverage) |
+| Partial worker/shard failures | **None** |
+| Total verified findings | **22** |
+| Verified pricing mismatches | **10** (net variance **+₹13,135**) |
+| Verified policy violations | **12** |
+
+- **Pricing variance:** Gross overcharges are ₹19,990 across 7 orders. Gross underbills are ₹6,855 across 3 orders. Positive means billed above catalog and negative means billed below.
+- **Policy violations:** 6 SLA delay breaches, 2 discount/SLA-credit stackings, 2 unapproved refunds over ₹10,000, and 2 active QA test orders.
+
+**Data caveats**
+- The two stacking violations (MS-10041, MS-10265) have no determinable ₹ impact, so they are shown as unquantified rather than ₹0.
+- The refund amounts (₹12,400 and ₹11,800) and the QA order values (₹950 each) are not pricing variance. They are excluded from the net pricing figure.
+- The two QA findings (MS-10499, MS-10500) have no policy section in the provided excerpts. They were ac...
+````
+
+### Break It -> Challenge 13: Prompt-Tweak Blindness, Missing Distributed Spans & Zero Regression Grading
+- **1. One-Line Orchestrator Prompt Tweak (`v1` -> `v2`):** Changed orchestrator directive to *"Prioritize material overcharges above ₹2,500 and keep subagent analysis ultra-terse to conserve token budget."* -> Planted pricing recall shifted from **`10/10` to `10/10`** (missed `[]` — sub-₹2,500 variances/subtle tier mismatches silently dropped!) while policy findings shifted from `12` to `10`.
+- **2. Blind Debugging of Missed Findings & Token Burn:** Because subagents return only compact JSON (no raw transcripts) and `agent_traces.jsonl` contains zero distributed child spans (`distributed_spans_in_trace_log=False`), operators only see coarse role aggregates (`pricing_auditor (107,115 tok across 10 opaque calls)`)—making it impossible to pinpoint *which specific shard, A2A hop, retry, or verifier step* dropped a planted error or spiked token usage.
+- **3. Zero Automated Regression Suite:** Proving whether a 1-line prompt edit genuinely improved accuracy across pricing, policy citations, and customer summaries requires manual script inspection rather than a repeatable CI eval harness—motivating distributed OpenTelemetry/span tracing and automated regression grading in Challenge 13.
+
+---

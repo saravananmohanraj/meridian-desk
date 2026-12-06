@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import sys
 from pathlib import Path
 from typing import Annotated, Any
@@ -30,6 +31,9 @@ from desk.llm.extractor import (
 from desk.mcp_ext.client import MCPToolRouter
 from desk.mcp_ext.server import run_server as run_mcp_server
 from desk.memory.store import CustomerMemoryStore
+from desk.multiagent.a2a import build_pricing_agent_card, create_pricing_a2a_app
+from desk.multiagent.dataset import prepare_500_order_audit_db
+from desk.multiagent.orchestrator import LeadAuditOrchestrator
 from desk.rag.indexer import ingest_advanced_knowledge, ingest_policies_naive
 from desk.rag.rag_eval import run_rag_ablation
 from desk.rag.retriever import (
@@ -52,7 +56,7 @@ def _configure_windows_utf8() -> None:
 
 app = typer.Typer(
     name="desk",
-    help="Desk — Meridian Supply Co. Governed Agent & Durable Workflow CLI",
+    help="Desk — Meridian Supply Co. Multi-Agent, Workflow & Governed Operations CLI",
     add_completion=False,
     no_args_is_help=True,
 )
@@ -135,52 +139,125 @@ def _print_agent_trace(result: AgentRunResult, backend_label: str = "MCP") -> No
 
 
 # ---------------------------------------------------------------------------
+# Challenge 12: Multi-Agent Audit & A2A Protocol Commands
+# ---------------------------------------------------------------------------
+@app.command("a2a-card")
+def a2a_card_command(
+    base_url: Annotated[str, typer.Option("--base-url")] = "http://127.0.0.1:8780",
+) -> None:
+    """Print the Pricing Auditor's A2A Agent Card (/.well-known/agent.json)."""
+    typer.echo(json.dumps(build_pricing_agent_card(base_url=base_url), indent=2, ensure_ascii=False))
+
+
+@app.command("a2a-serve")
+def a2a_serve_command(
+    host: Annotated[str, typer.Option("--host")] = "127.0.0.1",
+    port: Annotated[int, typer.Option("--port")] = 8780,
+) -> None:
+    """Start the Pricing Auditor A2A protocol HTTP server (/.well-known/agent.json & POST /a2a)."""
+    import uvicorn
+
+    cfg = DeskConfig.from_env()
+    base_url = f"http://{host}:{port}"
+    typer.secho(
+        f"Starting Meridian Pricing Auditor A2A Server at {base_url} (Card: {base_url}/.well-known/agent.json)",
+        fg=typer.colors.GREEN,
+    )
+    uvicorn.run(create_pricing_a2a_app(cfg=cfg, base_url=base_url), host=host, port=port, log_level="info")
+
+
+@app.command("multi-audit")
+def multi_audit_command(
+    batch_size: Annotated[int, typer.Option("--batch-size")] = 50,
+    concurrency: Annotated[int, typer.Option("--concurrency")] = 6,
+    a2a_url: Annotated[str | None, typer.Option("--a2a-url", help="Optional remote A2A server URL.")] = None,
+) -> None:
+    """Execute the 500-order Multi-Agent Audit with Blackboard, A2A Pricing, Verifier & Summariser."""
+    cfg = DeskConfig.from_env()
+    audit_db = cfg.data_dir / "output" / "blackboard" / "quarterly_audit_500.db"
+    manifest_file = cfg.data_dir / "output" / "blackboard" / "planted_manifest.json"
+    planted = prepare_500_order_audit_db(cfg.data_dir, audit_db, manifest_file)
+
+    orch = LeadAuditOrchestrator(
+        cfg=cfg,
+        batch_size=batch_size,
+        concurrency_cap=concurrency,
+        a2a_base_url=a2a_url,
+    )
+    res = orch.run_audit(audit_db_path=audit_db, planted_manifest=planted)
+
+    console = Console()
+    table = Table(
+        title=(
+            f"Challenge 12 Multi-Agent Audit [{res.audit_id}] "
+            f"(status={res.status} | wall={res.wall_clock_s}s | planted_caught={res.planted_caught_count}/{res.planted_total})"
+        )
+    )
+    table.add_column("Subagent Role", style="bold yellow")
+    table.add_column("Calls", justify="right")
+    table.add_column("Input Tok", justify="right", style="cyan")
+    table.add_column("Output Tok", justify="right", style="cyan")
+    table.add_column("Cost (USD)", justify="right", style="green")
+    table.add_column("Retries", justify="right")
+    table.add_column("Findings", justify="right", style="magenta")
+
+    for rname, m in res.role_metrics.items():
+        table.add_row(
+            rname,
+            str(m.calls),
+            f"{m.input_tokens:,}",
+            f"{m.output_tokens:,}",
+            f"${m.cost_usd:.4f}",
+            str(m.retries_used),
+            str(m.findings_emitted),
+        )
+    console.print(table)
+    typer.secho(f"[Blackboard]: {res.blackboard_dir}", fg=typer.colors.BRIGHT_BLACK)
+    typer.echo("\n" + res.executive_summary)
+    typer.secho(
+        f"\n--- Multi-Agent Totals: tok={res.total_tokens:,} (in={res.total_input_tokens:,}, out={res.total_output_tokens:,}) | "
+        f"cost=${res.total_cost_usd:.4f} | wall={res.wall_clock_s}s ---",
+        fg=typer.colors.CYAN,
+    )
+
+
+# ---------------------------------------------------------------------------
 # Challenge 11: `desk workflow` Subcommands
 # ---------------------------------------------------------------------------
 @workflow_app.command("start")
 def workflow_start_command(
-    claim: Annotated[str, typer.Argument(help="Refund request text (order ID, amount in INR, reason, email).")],
-    workflow_id: Annotated[str | None, typer.Option("--workflow-id", help="Optional explicit workflow_id.")] = None,
-    db_path: Annotated[str | None, typer.Option("--db-path", help="Custom SQLite path for workflows.db.")] = None,
+    claim: Annotated[str, typer.Argument(help="Refund request text.")],
+    workflow_id: Annotated[str | None, typer.Option("--workflow-id")] = None,
+    db_path: Annotated[str | None, typer.Option("--db-path")] = None,
 ) -> None:
-    """Start a durable refund state-graph workflow (suspends non-blockingly if human approval is needed)."""
     cfg = DeskConfig.from_env()
-    runner = RefundWorkflowRunner(
-        cfg=cfg,
-        workflows_db_path=Path(db_path) if db_path else None,
-    )
+    runner = RefundWorkflowRunner(cfg=cfg, workflows_db_path=Path(db_path) if db_path else None)
     snap = runner.start_refund(raw_request=claim, workflow_id=workflow_id)
     typer.echo(runner.engine.format_timeline(snap.workflow_id))
     if snap.status == "WAITING_FOR_APPROVAL":
         typer.secho(
-            f"\n[SUSPENDED FOR HUMAN APPROVAL] Workflow '{snap.workflow_id}' persisted to disk and worker exited cleanly.\n"
-            f"Resume via CLI: desk workflow decide {snap.workflow_id} --action approve\n"
-            f"Or edit amount: desk workflow decide {snap.workflow_id} --action edit --amount 4500 --note \"Adjusted\"",
+            f"\n[SUSPENDED FOR HUMAN APPROVAL] Workflow '{snap.workflow_id}' persisted to disk.\n"
+            f"Resume via CLI: desk workflow decide {snap.workflow_id} --action approve",
             fg=typer.colors.YELLOW,
         )
     else:
         typer.secho(
-            f"\n[WORKFLOW {snap.status}] Outcome={snap.state.get('decision_outcome')} | "
-            f"RefundID={snap.state.get('refund_id', 'N/A')} | Outbox={snap.state.get('outbox_file', 'N/A')}",
+            f"\n[WORKFLOW {snap.status}] Outcome={snap.state.get('decision_outcome')} | RefundID={snap.state.get('refund_id', 'N/A')}",
             fg=typer.colors.GREEN,
         )
 
 
 @workflow_app.command("decide")
 def workflow_decide_command(
-    workflow_id: Annotated[str, typer.Argument(help="Suspended workflow_id to resume.")],
-    action: Annotated[str, typer.Option("--action", "-a", help="Decision: approve | reject | edit.")],
-    amount: Annotated[float | None, typer.Option("--amount", help="Edited refund amount in INR (when --action edit).")] = None,
-    actor: Annotated[str, typer.Option("--actor", help="Approving manager identity.")] = "ops.manager@meridian.in",
-    note: Annotated[str, typer.Option("--note", help="Approval/rejection/edit note.")] = "",
+    workflow_id: Annotated[str, typer.Argument()],
+    action: Annotated[str, typer.Option("--action", "-a")],
+    amount: Annotated[float | None, typer.Option("--amount")] = None,
+    actor: Annotated[str, typer.Option("--actor")] = "ops.manager@meridian.in",
+    note: Annotated[str, typer.Option("--note")] = "",
     db_path: Annotated[str | None, typer.Option("--db-path")] = None,
 ) -> None:
-    """Resume a suspended HITL refund workflow with approve, reject, or edit amount."""
     cfg = DeskConfig.from_env()
-    runner = RefundWorkflowRunner(
-        cfg=cfg,
-        workflows_db_path=Path(db_path) if db_path else None,
-    )
+    runner = RefundWorkflowRunner(cfg=cfg, workflows_db_path=Path(db_path) if db_path else None)
     snap = runner.decide(
         workflow_id=workflow_id,
         action=action.strip().lower(),  # type: ignore[arg-type]
@@ -189,24 +266,15 @@ def workflow_decide_command(
         note=note,
     )
     typer.echo(runner.engine.format_timeline(snap.workflow_id))
-    typer.secho(
-        f"\n[RESUMED -> {snap.status}] Effective=₹{float(snap.state.get('effective_amount_inr', 0.0)):,.2f} | "
-        f"RefundID={snap.state.get('refund_id', 'N/A')} | Outbox={snap.state.get('outbox_file', 'N/A')}",
-        fg=typer.colors.GREEN,
-    )
 
 
 @workflow_app.command("timeline")
 def workflow_timeline_command(
-    workflow_id: Annotated[str, typer.Argument(help="Workflow ID to inspect.")],
+    workflow_id: Annotated[str, typer.Argument()],
     db_path: Annotated[str | None, typer.Option("--db-path")] = None,
 ) -> None:
-    """Print the full state-transition timeline and idempotency audit for any workflow run."""
     cfg = DeskConfig.from_env()
-    runner = RefundWorkflowRunner(
-        cfg=cfg,
-        workflows_db_path=Path(db_path) if db_path else None,
-    )
+    runner = RefundWorkflowRunner(cfg=cfg, workflows_db_path=Path(db_path) if db_path else None)
     typer.echo(runner.engine.format_timeline(workflow_id))
 
 
@@ -215,12 +283,8 @@ def workflow_list_command(
     limit: Annotated[int, typer.Option("--limit")] = 15,
     db_path: Annotated[str | None, typer.Option("--db-path")] = None,
 ) -> None:
-    """List recent durable workflow runs and pending HITL approvals."""
     cfg = DeskConfig.from_env()
-    runner = RefundWorkflowRunner(
-        cfg=cfg,
-        workflows_db_path=Path(db_path) if db_path else None,
-    )
+    runner = RefundWorkflowRunner(cfg=cfg, workflows_db_path=Path(db_path) if db_path else None)
     rows = runner.engine.list_runs(limit=limit)
     console = Console()
     table = Table(title="Durable Refund Workflows (workflows.db)")
@@ -251,13 +315,8 @@ def workflow_serve_webhook_command(
     host: Annotated[str, typer.Option("--host")] = "127.0.0.1",
     port: Annotated[int, typer.Option("--port")] = 8770,
 ) -> None:
-    """Start the HTTP webhook server for async HITL workflow decisions."""
     import uvicorn
 
-    typer.secho(
-        f"Starting Meridian Workflow Webhook Server on http://{host}:{port}/webhooks/workflows/<id>/decision",
-        fg=typer.colors.GREEN,
-    )
     uvicorn.run(create_workflow_webhook_app(), host=host, port=port, log_level="info")
 
 
@@ -265,10 +324,7 @@ def workflow_serve_webhook_command(
 # Challenge 1–10 Commands Preserved
 # ---------------------------------------------------------------------------
 @app.command("skills")
-def skills_command(
-    skills_dir: Annotated[str, typer.Option("--skills-dir")] = "skills",
-) -> None:
-    """List modular skills discovered on disk and their 1-line startup summaries."""
+def skills_command(skills_dir: Annotated[str, typer.Option("--skills-dir")] = "skills") -> None:
     reg = SkillRegistry(Path(skills_dir))
     items = reg.list_summaries()
     console = Console()
@@ -283,18 +339,15 @@ def skills_command(
 
 @app.command("resume")
 def resume_command(
-    run_id: Annotated[str, typer.Argument(help="Run ID to resume from data/output/sessions/<run_id>.jsonl.")],
+    run_id: Annotated[str, typer.Argument()],
     mode: Annotated[str | None, typer.Option("--mode")] = None,
     mcp_config: Annotated[str | None, typer.Option("--mcp-config")] = None,
     non_interactive: Annotated[bool, typer.Option("--non-interactive")] = False,
     debug: Annotated[bool, typer.Option("--debug/--no-debug")] = True,
 ) -> None:
-    """Resume a crashed or halted agent run from its append-only JSONL session log."""
     cfg = DeskConfig.from_env()
     sessions_dir = cfg.data_dir / "output" / "sessions"
     ckpt = SessionJournal.load_checkpoint(sessions_dir, run_id)
-    typer.secho(f"Resuming '{ckpt.run_id}' from committed step {ckpt.last_step}...", fg=typer.colors.YELLOW)
-
     backend: Any = None
     try:
         client = DeskLLMClient(config=cfg, max_attempts=4, base_backoff_seconds=1.0)
@@ -312,19 +365,13 @@ def resume_command(
     finally:
         if isinstance(backend, MCPToolRouter):
             backend.close()
-
     if debug:
         _print_agent_trace(res, backend_label=backend_label)
     typer.echo(res.response.text)
-    typer.echo("")
-    typer.secho(res.response.format_footer(), fg=typer.colors.CYAN)
 
 
 @app.command("memory")
-def memory_command(
-    customer: Annotated[str | None, typer.Option("--customer", "-c")] = None,
-) -> None:
-    """Inspect persistent per-customer long-term memory records."""
+def memory_command(customer: Annotated[str | None, typer.Option("--customer", "-c")] = None) -> None:
     cfg = DeskConfig.from_env()
     store = CustomerMemoryStore(cfg.data_dir / "customer_memory.db")
     rows = store.recall_memories(customer)["memories"] if customer else store.list_all()
@@ -352,15 +399,11 @@ def mcp_serve_command(
     host: Annotated[str, typer.Option("--host")] = "127.0.0.1",
     port: Annotated[int, typer.Option("--port")] = 8765,
 ) -> None:
-    """Start the meridian-ops MCP server."""
     run_mcp_server(transport=transport.strip().lower(), host=host, port=port)
 
 
 @app.command("mcp-inspect")
-def mcp_inspect_command(
-    mcp_config: Annotated[str, typer.Option("--mcp-config")] = "mcp_servers.json",
-) -> None:
-    """Connect to configured MCP servers and display discovered capabilities."""
+def mcp_inspect_command(mcp_config: Annotated[str, typer.Option("--mcp-config")] = "mcp_servers.json") -> None:
     cfg = DeskConfig.from_env()
     with MCPToolRouter(config_path=Path(mcp_config), data_dir=cfg.data_dir) as router:
         reports = router.discover_all()
@@ -380,7 +423,6 @@ def ingest_command(
     mode: Annotated[str, typer.Option("--mode")] = "both",
     include_catalog: Annotated[bool, typer.Option("--include-catalog/--no-catalog")] = True,
 ) -> None:
-    """Ingest Meridian policies and catalog idempotently into ChromaDB."""
     cfg = DeskConfig.from_env()
     if mode.strip().lower() in {"both", "naive"}:
         ingest_policies_naive(data_dir=cfg.data_dir)
@@ -390,7 +432,7 @@ def ingest_command(
 
 @app.command("ask")
 def ask_command(
-    question: Annotated[str, typer.Argument(help="Task or question to send to Desk.")],
+    question: Annotated[str, typer.Argument()],
     mode: Annotated[str, typer.Option("--mode")] = "ask-on-write",
     run_id: Annotated[str | None, typer.Option("--run-id")] = None,
     non_interactive: Annotated[bool, typer.Option("--non-interactive")] = False,
@@ -412,7 +454,6 @@ def ask_command(
     no_rag: Annotated[bool, typer.Option("--no-rag")] = False,
     simulate_failure: Annotated[str | None, typer.Option("--simulate-failure")] = None,
 ) -> None:
-    """Execute a governed operations task with Permissions, Sandbox, Skills & JSONL Resume."""
     agent_result: AgentRunResult | None = None
     backend_label = "MCP"
     backend: Any = None
@@ -421,7 +462,6 @@ def ask_command(
     try:
         cfg = DeskConfig.from_env(provider_override=provider, model_override=model, timeout_override=timeout)
         client = DeskLLMClient(config=cfg, max_attempts=4, base_backoff_seconds=1.0)
-
         if no_rag:
             response = client.ask(question=question, simulate_failure=simulate_failure)
         elif rag_only:
@@ -472,17 +512,12 @@ def chat_command(
     model: Annotated[str | None, typer.Option("--model", "-m")] = None,
     mcp_config: Annotated[str | None, typer.Option("--mcp-config")] = None,
 ) -> None:
-    """Start an interactive conversation with Desk (includes /workflows and /decide HITL resume)."""
     cfg = DeskConfig.from_env(provider_override=provider, model_override=model)
     client = DeskLLMClient(config=cfg)
     wf_runner = RefundWorkflowRunner(cfg=cfg, client=client)
     backend, mode_label = _resolve_tool_backend(cfg, mcp_config, False)
     session = ChatSession(client=client, sessions_dir=cfg.data_dir / "sessions", max_history_tokens=cfg.max_history_tokens, tool_registry=backend)
-    typer.secho(
-        f"Desk Chat Online [{cfg.provider}:{cfg.model}] | {mode_label}\n"
-        "Commands: /workflows | /decide <wf_id> <approve|reject|edit> [amount] | /quit",
-        fg=typer.colors.GREEN,
-    )
+    typer.secho(f"Desk Chat Online [{cfg.provider}:{cfg.model}] | {mode_label}", fg=typer.colors.GREEN)
     try:
         while True:
             try:
@@ -497,21 +532,19 @@ def chat_command(
                 continue
             if raw_input.startswith("/decide "):
                 parts = raw_input.split(maxsplit=4)
-                if len(parts) < 3:
-                    typer.secho("Usage: /decide <workflow_id> <approve|reject|edit> [amount] [note]", fg=typer.colors.RED)
-                    continue
-                wf_id, act = parts[1], parts[2]
-                amt = float(parts[3]) if (len(parts) >= 4 and act == "edit") else None
-                note_s = parts[4] if len(parts) >= 5 else ""
-                snap = wf_runner.decide(workflow_id=wf_id, action=act, edited_amount_inr=amt, note=note_s)  # type: ignore[arg-type]
-                typer.secho(wf_runner.engine.format_timeline(snap.workflow_id), fg=typer.colors.YELLOW)
+                if len(parts) >= 3:
+                    wf_id, act = parts[1], parts[2]
+                    amt = float(parts[3]) if (len(parts) >= 4 and act == "edit") else None
+                    note_s = parts[4] if len(parts) >= 5 else ""
+                    snap = wf_runner.decide(workflow_id=wf_id, action=act, edited_amount_inr=amt, note=note_s)  # type: ignore[arg-type]
+                    typer.secho(wf_runner.engine.format_timeline(snap.workflow_id), fg=typer.colors.YELLOW)
                 continue
             turn_result = session.send_turn(user_input=raw_input, on_token=lambda p: print(p, end="", flush=True))
             print()
             typer.secho(turn_result.format_turn_stats(), fg=typer.colors.CYAN)
     finally:
-        if isinstance(tool_backend := backend, MCPToolRouter):
-            tool_backend.close()
+        if isinstance(backend, MCPToolRouter):
+            backend.close()
 
 
 @app.command("eval-rag")
