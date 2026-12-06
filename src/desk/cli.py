@@ -47,6 +47,9 @@ from desk.tools.runner import ToolRegistry, run_single_tool_turn
 from desk.workflows.refund_graph import RefundWorkflowRunner
 from desk.workflows.webhook import create_workflow_webhook_app
 
+from pathlib import Path
+from desk.evals.runner import run_desk_eval
+from desk.observability import instrument_desk_runtime
 
 def _configure_windows_utf8() -> None:
     for stream in (sys.stdout, sys.stderr):
@@ -60,6 +63,8 @@ app = typer.Typer(
     add_completion=False,
     no_args_is_help=True,
 )
+
+instrument_desk_runtime()
 
 workflow_app = typer.Typer(
     name="workflow",
@@ -574,6 +579,35 @@ def eval_emails_command() -> None:
     report = evaluate_extractions(data_dir=cfg.data_dir)
     typer.echo(f"Accuracy={report['overall_field_accuracy_pct']:.2f}%")
 
+@app.command("eval")
+def eval_command(
+    suite: str = typer.Option(
+        "full", "--suite", help="Suite mode: 'full' (54 cases) or 'smoke' (7 gate cases)"
+    ),
+    trials: int = typer.Option(
+        3, "--trials", min=1, max=10, help="State-reset runs per test case (3-5 recommended)"
+    ),
+    broken_prompt_check: bool = typer.Option(
+        False, "--broken-prompt-check", help="Run with intentionally broken prompt to verify CI blocks it"
+    ),
+    live: bool = typer.Option(
+        False, "--live", help="Invoke live Bedrock agent loop in addition to instrumented harness"
+    ),
+    fail_under: float = typer.Option(
+        90.0, "--fail-under", help="Minimum pass-every-time % required for CI pass"
+    ),
+) -> None:
+    """Challenge 13 — Run 54-case state-reset multi-trial evals, 3 graders, OTel spans & judge calibration."""
+    report = run_desk_eval(
+        project_root=Path.cwd(),
+        suite=suite,
+        trials=trials,
+        broken_prompt=broken_prompt_check,
+        live_agent=live,
+        fail_under=fail_under,
+    )
+    if not report.ci_gate_passed:
+        raise typer.Exit(code=1)
 
 if __name__ == "__main__":
     app()

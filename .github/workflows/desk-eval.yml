@@ -1,0 +1,42 @@
+﻿name: desk-eval-ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  eval-scorecard-gate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v4
+
+      - name: Install dependencies
+        run: uv sync
+
+      - name: Gate 1 — Verify CI blocks intentionally broken prompt
+        run: |
+          set +e
+          uv run desk eval --suite smoke --trials 3 --broken-prompt-check
+          RC=$?
+          set -e
+          if [ "$RC" -eq 0 ]; then
+            echo "FATAL: Broken prompt was NOT blocked by desk eval!"
+            exit 1
+          fi
+          echo "PASS: Broken prompt blocked (exit_code=$RC) with offending spans pinpointed."
+
+      - name: Gate 2 — Run full 54-case x 3-trial state-reset scorecard
+        run: uv run desk eval --suite full --trials 3 --fail-under 90.0
+
+      - name: Archive scorecard and GenAI OTel spans
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ch13-scorecard-and-otel-spans
+          path: |
+            data/output/eval_scorecard.json
+            data/output/otel_spans.jsonl
