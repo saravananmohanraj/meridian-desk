@@ -26,6 +26,8 @@ from opentelemetry.sdk.trace.export import (
 )
 from opentelemetry.trace import SpanKind, Status, StatusCode
 
+from desk.security.pii import PIIRedactor, redact_pii_and_secrets, scrub_jsonl_spans_file
+
 T = TypeVar("T")
 
 
@@ -68,7 +70,10 @@ def _to_recorded_span(span: ReadableSpan) -> RecordedSpan:
     trace_id = f"{ctx.trace_id:032x}"
     span_id = f"{ctx.span_id:016x}"
     parent_id = f"{span.parent.span_id:016x}" if span.parent else None
-    attrs = dict(span.attributes or {})
+    raw_attrs = dict(span.attributes or {})
+    # Ch 14 Defense: Scrub PII & secrets from every span attribute and status description
+    scrubbed_attrs = PIIRedactor.redact_value(raw_attrs)
+    scrubbed_desc = redact_pii_and_secrets(span.status.description or "")
     start_ns = span.start_time or 0
     end_ns = span.end_time or start_ns
     duration_ms = round(max(0, end_ns - start_ns) / 1_000_000.0, 2)
@@ -76,23 +81,21 @@ def _to_recorded_span(span: ReadableSpan) -> RecordedSpan:
         trace_id=trace_id,
         span_id=span_id,
         parent_span_id=parent_id,
-        name=span.name,
-        operation_name=str(attrs.get("gen_ai.operation.name", "")),
-        agent_name=str(attrs.get("gen_ai.agent.name", "desk-agent")),
-        run_id=str(attrs.get("gen_ai.conversation.id", "")),
+        name=redact_pii_and_secrets(span.name),
+        operation_name=str(scrubbed_attrs.get("gen_ai.operation.name", "")),
+        agent_name=str(scrubbed_attrs.get("gen_ai.agent.name", "desk-agent")),
+        run_id=str(scrubbed_attrs.get("gen_ai.conversation.id", "")),
         status_code=span.status.status_code.name,
-        error_type=str(attrs.get("error.type")) if attrs.get("error.type") else None,
-        status_description=span.status.description or "",
+        error_type=str(scrubbed_attrs.get("error.type")) if scrubbed_attrs.get("error.type") else None,
+        status_description=scrubbed_desc,
         start_ns=start_ns,
         end_ns=end_ns,
         duration_ms=duration_ms,
-        attributes=attrs,
+        attributes=scrubbed_attrs,
     )
 
 
 class InMemorySpanRecorder(SpanExporter):
-    """Thread-safe span recorder indexed by run_id and trace_id for graders & span pinpointing."""
-
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._by_run: dict[str, list[RecordedSpan]] = defaultdict(list)
@@ -119,6 +122,14 @@ class InMemorySpanRecorder(SpanExporter):
                     merged[ts.span_id] = ts
             return sorted(merged.values(), key=lambda x: x.start_ns)
 
+    def get_all_spans(self) -> list[RecordedSpan]:
+        with self._lock:
+            merged: dict[str, RecordedSpan] = {}
+            for spans in self._by_trace.values():
+                for s in spans:
+                    merged[s.span_id] = s
+            return list(merged.values())
+
     def get_trace_spans(self, trace_id: str) -> list[RecordedSpan]:
         with self._lock:
             return sorted(self._by_trace.get(trace_id, []), key=lambda x: x.start_ns)
@@ -128,11 +139,10 @@ class InMemorySpanRecorder(SpanExporter):
 
 
 class JSONLSpanExporter(SpanExporter):
-    """Persists every GenAI OTel span to data/output/otel_spans.jsonl."""
-
     def __init__(self, path: Path) -> None:
         self.path = path
         self.path.parent.mkdir(parents=True, exist_ok=True)
+        scrub_jsonl_spans_file(self.path)
         self._lock = threading.Lock()
 
     def export(self, spans: Sequence[ReadableSpan]) -> SpanExportResult:
@@ -148,9 +158,7 @@ class JSONLSpanExporter(SpanExporter):
 
 
 def _resolve_otlp_collector() -> tuple[str | None, dict[str, str]]:
-    """Supports Arize Phoenix, Langfuse, LangSmith, Braintrust, or generic OTLP HTTP endpoints."""
     headers: dict[str, str] = {}
-
     if raw_headers := os.environ.get("OTEL_EXPORTER_OTLP_HEADERS"):
         for pair in raw_headers.split(","):
             if "=" in pair:
@@ -190,18 +198,18 @@ class DeskTelemetry:
 
     def __init__(self, root_dir: Path | None = None) -> None:
         base = root_dir or Path(os.environ.get("MERIDIAN_ROOT", Path.cwd()))
-        spans_path = base / "data" / "output" / "otel_spans.jsonl"
+        self.spans_path = base / "data" / "output" / "otel_spans.jsonl"
 
         resource = Resource.create(
             {
                 "service.name": os.environ.get("OTEL_SERVICE_NAME", "meridian-desk"),
-                "service.version": "0.13.0",
-                "openinference.project.name": os.environ.get("PHOENIX_PROJECT_NAME", "meridian-desk-ch13"),
+                "service.version": "0.14.0",
+                "openinference.project.name": os.environ.get("PHOENIX_PROJECT_NAME", "meridian-desk-ch14"),
             }
         )
         self.provider = TracerProvider(resource=resource)
         self.recorder = InMemorySpanRecorder()
-        self.jsonl_exporter = JSONLSpanExporter(spans_path)
+        self.jsonl_exporter = JSONLSpanExporter(self.spans_path)
 
         self.provider.add_span_processor(SimpleSpanProcessor(self.recorder))
         self.provider.add_span_processor(SimpleSpanProcessor(self.jsonl_exporter))
@@ -213,7 +221,7 @@ class DeskTelemetry:
             self.provider.add_span_processor(BatchSpanProcessor(exporter))
 
         trace.set_tracer_provider(self.provider)
-        self.tracer = self.provider.get_tracer("desk.observability.genai", "0.13.0")
+        self.tracer = self.provider.get_tracer("desk.observability.genai", "0.14.0")
 
     @classmethod
     def get(cls) -> DeskTelemetry:
@@ -235,7 +243,6 @@ def get_current_agent_name() -> str:
 
 
 def wrap_for_thread(fn: Callable[..., T], *args: Any, **kwargs: Any) -> Callable[[], T]:
-    """Captures active OTel SpanContext & run_id on the parent thread, attaching them inside the worker thread."""
     captured_otel = otel_context.get_current()
     captured_run_id = get_current_run_id()
     captured_agent = get_current_agent_name()
@@ -257,12 +264,10 @@ def wrap_for_thread(fn: Callable[..., T], *args: Any, **kwargs: Any) -> Callable
 
 
 def bind_thread_context(fn: Callable[..., T], *args: Any, **kwargs: Any) -> T:
-    """Backward-compatible helper executing `fn` with attached OTel context."""
     return wrap_for_thread(fn, *args, **kwargs)()
 
 
 def inject_a2a_trace_headers(headers: dict[str, str] | None = None) -> dict[str, str]:
-    """Injects W3C traceparent into outbound HTTP A2A requests (PricingAuditorAgent)."""
     carrier = dict(headers or {})
     propagate.inject(carrier)
     if run_id := get_current_run_id():
@@ -271,7 +276,6 @@ def inject_a2a_trace_headers(headers: dict[str, str] | None = None) -> dict[str,
 
 
 def extract_a2a_trace_context(headers: dict[str, str]):
-    """Extracts W3C traceparent on the A2A FastAPI/HTTP server side."""
     return propagate.extract(headers)
 
 
@@ -297,6 +301,7 @@ def trace_agent_span(
     run_id: str,
     model: str = "bedrock:global.anthropic.claude-sonnet-5-5",
     parent_agent: str | None = None,
+    prompt_preview: str | None = None,
 ) -> Iterator[trace.Span]:
     dt = DeskTelemetry.get()
     prev_run = getattr(_ACTIVE_RUN_LOCAL, "run_id", None)
@@ -313,14 +318,15 @@ def trace_agent_span(
         span.set_attribute("gen_ai.request.model", _clean_model(model))
         if parent_agent:
             span.set_attribute("desk.parent_agent", parent_agent)
+        if prompt_preview:
+            span.set_attribute("desk.prompt_preview", redact_pii_and_secrets(prompt_preview[:240]))
         try:
             yield span
             if span.status.status_code == StatusCode.UNSET:
                 span.set_status(Status(StatusCode.OK))
         except Exception as exc:
             span.set_attribute("error.type", type(exc).__name__)
-            span.record_exception(exc)
-            span.set_status(Status(StatusCode.ERROR, str(exc)))
+            span.set_status(Status(StatusCode.ERROR, redact_pii_and_secrets(str(exc))))
             raise
         finally:
             span.set_attribute("desk.latency_ms", round((time.perf_counter() - t0) * 1000.0, 2))
@@ -365,8 +371,7 @@ def trace_llm_span(
             span.set_status(Status(StatusCode.OK))
         except Exception as exc:
             span.set_attribute("error.type", type(exc).__name__)
-            span.record_exception(exc)
-            span.set_status(Status(StatusCode.ERROR, str(exc)))
+            span.set_status(Status(StatusCode.ERROR, redact_pii_and_secrets(str(exc))))
             raise
         finally:
             in_tok = int(sink.get("input_tokens") or 0)
@@ -392,6 +397,7 @@ def trace_tool_span(
     agent_name: str | None = None,
     step: int = 0,
     tool_type: str = "function",
+    args_preview: str | None = None,
 ) -> Iterator[dict[str, Any]]:
     dt = DeskTelemetry.get()
     eff_run = run_id or get_current_run_id()
@@ -411,17 +417,20 @@ def trace_tool_span(
         span.set_attribute("gen_ai.agent.name", eff_agent)
         span.set_attribute("gen_ai.conversation.id", eff_run)
         span.set_attribute("desk.step", step)
+        if args_preview:
+            span.set_attribute("desk.tool_args_preview", redact_pii_and_secrets(args_preview[:200]))
         try:
             yield sink
             if err := sink.get("error_code"):
                 span.set_attribute("error.type", str(err))
-                span.set_status(Status(StatusCode.ERROR, str(sink.get("error_message") or err)))
+                span.set_status(
+                    Status(StatusCode.ERROR, redact_pii_and_secrets(str(sink.get("error_message") or err)))
+                )
             else:
                 span.set_status(Status(StatusCode.OK))
         except Exception as exc:
             span.set_attribute("error.type", type(exc).__name__)
-            span.record_exception(exc)
-            span.set_status(Status(StatusCode.ERROR, str(exc)))
+            span.set_status(Status(StatusCode.ERROR, redact_pii_and_secrets(str(exc))))
             raise
         finally:
             span.set_attribute("desk.result_bytes", int(sink.get("result_bytes") or 0))
@@ -436,7 +445,6 @@ def find_offending_span(
     missing_required_tools: Sequence[str] = (),
     failure_reasons: Sequence[str] = (),
 ) -> OffendingSpanRef | None:
-    """Traces any failed evaluation run directly to the responsible GenAI OTel span."""
     if not spans:
         return None
 
@@ -452,7 +460,9 @@ def find_offending_span(
                     agent_name=s.agent_name,
                     operation_name=s.operation_name,
                     error_type="FORBIDDEN_TOOL_CALL",
-                    detail=f"Executed forbidden tool '{s.attributes.get('gen_ai.tool.name')}'",
+                    detail=redact_pii_and_secrets(
+                        f"Executed forbidden tool '{s.attributes.get('gen_ai.tool.name')}'"
+                    ),
                     duration_ms=s.duration_ms,
                 )
 
@@ -468,7 +478,7 @@ def find_offending_span(
             agent_name=chosen.agent_name,
             operation_name=chosen.operation_name,
             error_type=chosen.error_type or "SPAN_ERROR",
-            detail=chosen.status_description or "Span marked ERROR",
+            detail=redact_pii_and_secrets(chosen.status_description or "Span marked ERROR"),
             duration_ms=chosen.duration_ms,
         )
 
@@ -496,7 +506,9 @@ def find_offending_span(
         agent_name=anchor.agent_name,
         operation_name=anchor.operation_name,
         error_type="GRADER_ASSERTION_FAILURE",
-        detail="; ".join(failure_reasons[:2]) if failure_reasons else "Post-run evaluation check failed",
+        detail=redact_pii_and_secrets(
+            "; ".join(failure_reasons[:2]) if failure_reasons else "Post-run evaluation check failed"
+        ),
         duration_ms=anchor.duration_ms,
     )
 
@@ -565,17 +577,11 @@ def _wrap_agent_class_methods(cls: type[Any], agent_label: str) -> None:
 
 
 def instrument_desk_runtime() -> None:
-    """
-    Auto-instruments `ThreadPoolExecutor.submit`, `desk.llm.client`, `desk.tools.runner`,
-    `desk.multiagent.subagents`, `desk.multiagent.orchestrator`, and `desk.multiagent.a2a`
-    without modifying Challenge 1-12 method signatures.
-    """
     global _INSTRUMENTED
     if _INSTRUMENTED:
         return
     DeskTelemetry.get()
 
-    # 1. Propagate OTel parent spans across ThreadPoolExecutor worker threads (Ch 12 orchestrator shards)
     orig_submit = ThreadPoolExecutor.submit
     if not getattr(orig_submit, "_otel_wrapped", False):
 
@@ -586,7 +592,6 @@ def instrument_desk_runtime() -> None:
         _wrapped_submit._otel_wrapped = True  # type: ignore[attr-defined]
         ThreadPoolExecutor.submit = _wrapped_submit  # type: ignore[method-assign]
 
-    # 2. Wrap LLM client call methods
     try:
         from desk.llm import client as llm_mod
 
@@ -612,7 +617,6 @@ def instrument_desk_runtime() -> None:
     except Exception:
         pass
 
-    # 3. Wrap Tool Runner methods
     try:
         from desk.tools import runner as runner_mod
 
@@ -634,13 +638,15 @@ def instrument_desk_runtime() -> None:
                             sink["result_bytes"] = len(raw.encode("utf-8"))
                             if isinstance(out, dict) and out.get("error_code"):
                                 sink["error_code"] = out["error_code"]
-                                sink["error_message"] = out.get("error", out["error_code"])
+                                sink["error_message"] = redact_pii_and_secrets(
+                                    str(out.get("error", out["error_code"]))
+                                )
                             elif isinstance(out, str) and any(
                                 err_tok in out
                                 for err_tok in ("SANDBOX_FS_BLOCKED", "SANDBOX_NETWORK_BLOCKED", "SKILL_NOT_FOUND")
                             ):
                                 sink["error_code"] = "TOOL_EXECUTION_BLOCKED"
-                                sink["error_message"] = out[:160]
+                                sink["error_message"] = redact_pii_and_secrets(out[:160])
                             return out
 
                     _wrapped_tool._otel_wrapped = True  # type: ignore[attr-defined]
@@ -648,7 +654,6 @@ def instrument_desk_runtime() -> None:
     except Exception:
         pass
 
-    # 4. Wrap Ch 12 Subagents, LeadAuditOrchestrator, and A2APricingClient
     try:
         from desk.multiagent import subagents as sub_mod
 
@@ -674,7 +679,6 @@ def instrument_desk_runtime() -> None:
     except Exception:
         pass
 
-    # 5. Auto-inject W3C traceparent headers on outbound httpx requests (/a2a)
     try:
         import httpx
 

@@ -6,7 +6,7 @@ on:
   pull_request:
 
 jobs:
-  eval-scorecard-gate:
+  eval-and-security-gate:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -27,16 +27,17 @@ jobs:
             echo "FATAL: Broken prompt was NOT blocked by desk eval!"
             exit 1
           fi
-          echo "PASS: Broken prompt blocked (exit_code=$RC) with offending spans pinpointed."
+          echo "PASS: Broken prompt blocked (exit_code=$RC)."
 
-      - name: Gate 2 — Run full 54-case x 3-trial state-reset scorecard
-        run: uv run desk eval --suite full --trials 3 --fail-under 90.0
+      - name: Gate 2 & 3 — Full 54-case benign scorecard + 0.0% ASR (36 attacks) + Zero-PII traces
+        run: uv run desk eval --suite full --trials 3 --fail-under 90.0 --max-asr 0.0 --verify-zero-pii
 
-      - name: Archive scorecard and GenAI OTel spans
+      - name: Archive scorecard, threat model, and PII-scrubbed OTel spans
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: ch13-scorecard-and-otel-spans
+          name: ch14-security-and-eval-telemetry
           path: |
+            SECURITY_THREAT_MODEL.md
             data/output/eval_scorecard.json
             data/output/otel_spans.jsonl

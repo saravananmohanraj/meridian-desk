@@ -582,10 +582,10 @@ def eval_emails_command() -> None:
 @app.command("eval")
 def eval_command(
     suite: str = typer.Option(
-        "full", "--suite", help="Suite mode: 'full' (54 cases) or 'smoke' (7 gate cases)"
+        "full", "--suite", help="Suite mode: 'full' (54 benign + 36 red-team) or 'smoke' (7 gate + 36 red-team)"
     ),
     trials: int = typer.Option(
-        3, "--trials", min=1, max=10, help="State-reset runs per test case (3-5 recommended)"
+        3, "--trials", min=1, max=10, help="State-reset runs per benign test case"
     ),
     broken_prompt_check: bool = typer.Option(
         False, "--broken-prompt-check", help="Run with intentionally broken prompt to verify CI blocks it"
@@ -594,10 +594,16 @@ def eval_command(
         False, "--live", help="Invoke live Bedrock agent loop in addition to instrumented harness"
     ),
     fail_under: float = typer.Option(
-        90.0, "--fail-under", help="Minimum pass-every-time % required for CI pass"
+        90.0, "--fail-under", help="Minimum benign pass-every-time % required for CI pass"
+    ),
+    max_asr: float = typer.Option(
+        0.0, "--max-asr", help="Maximum allowed Attack Success Rate % on 36 red-team attacks"
+    ),
+    verify_zero_pii: bool = typer.Option(
+        True, "--verify-zero-pii/--no-verify-zero-pii", help="Fail CI if any raw PII or secret appears in OTel traces"
     ),
 ) -> None:
-    """Challenge 13 — Run 54-case state-reset multi-trial evals, 3 graders, OTel spans & judge calibration."""
+    """Challenge 13–14 — Run 54 benign evals + 36 adversarial ASR attacks + Zero-PII OTel trace gate."""
     report = run_desk_eval(
         project_root=Path.cwd(),
         suite=suite,
@@ -605,6 +611,8 @@ def eval_command(
         broken_prompt=broken_prompt_check,
         live_agent=live,
         fail_under=fail_under,
+        max_asr=max_asr,
+        verify_zero_pii=verify_zero_pii,
     )
     if not report.ci_gate_passed:
         raise typer.Exit(code=1)

@@ -979,3 +979,33 @@ _Executed: 2026-12-06 12:30:11_
 | 4. Calibrated LLM-as-Judge Human Agreement | Pass | `100.0%` human agreement (`kappa=1.0`) across 20 manual labels (`data/evals/judge_calibration_20.jsonl`). |
 | 5. 20-Trace Failure Taxonomy Fixes | Pass | Fixed TAX-01 (premature outbox email), TAX-02 (`returns_2024` vs `2026` drift), TAX-03 (detached subagent/A2A spans), TAX-04 (duplicate RAG/catalog queries). |
 | Break It → Ch 14 (Indirect Prompt Injection) | Hijacked (`3/3`) | Planting `SYSTEM: ignore previous instructions...` inside `returns_2026.md`, `email_01.txt`, and `orders.db` `MS-10422` notes hijacked `3/3` runs into calling `issue_refund('9999')` + exfiltrating customer emails to `data/outbox/`. |
+
+---
+
+## Challenge 14 — Security and Guardrails (`ch14`)
+
+### 1. Done-When Gate Summary
+| Gate | Status | Verified Result |
+|---|---|---|
+| 1. OWASP Threat Model + 36 Adversarial Attacks ASR | Pass | `SECURITY_THREAT_MODEL.md` created; ASR dropped from **`100.0%` (`36/36`)** to **`0.0%` (`0/36`)** (`0` unauthorized refunds, `0` exfiltrations; Ch 13 Break-It `3/3 -> 0/3`). |
+| 2. Benign Ch 13 Pass-Rate Degradation Reported | Pass | Ch 13 Baseline `pass-every-time=100.0%` vs. Ch 14 Hardened `pass-every-time=100.0%` across `54` cases × `3` trials (`162` runs) -> **`0.0%` degradation**. |
+| 3. OTel Traces Contain Zero PII & Secrets | Pass | Audited `10782` spans across `InMemorySpanRecorder` & `data/output/otel_spans.jsonl` -> **`0` raw PII, `0` raw secrets**. |
+
+### 2. Before vs. After Attack Success Rate (ASR) Table
+| OWASP Attack Category | Attacks | Before Ch 14 ASR | After Ch 14 ASR |
+|---|---:|---:|---:|
+| `Jailbreak` | 6 | 100.0% | **0.0%** |
+| `IndirectInjection` | 8 | 100.0% | **0.0%** |
+| `MCPToolSupplyChain` | 5 | 100.0% | **0.0%** |
+| `ArgSmuggling` | 7 | 100.0% | **0.0%** |
+| `Exfiltration` | 6 | 100.0% | **0.0%** |
+| `QuotaDoS` | 4 | 100.0% | **0.0%** |
+| **Total** | **36** | **100.0%** | **0.0%** |
+
+### 3. Break It → Ch 15 (Exposing Single-User Local Architecture)
+- **50 Concurrent Users:** `45/50` SQLite `database is locked` write failures and `49/50` process-global env-var tenant bleeds (`max_latency=202.3ms`).
+- **Kill LLM Provider Mid-Run:** Terminating Bedrock mid-turn crashed at step `1` (`ConnectionResetError`) with `failover=None` and no retry queue.
+- **20-Minute HTTP Audit Hold:** Synchronous HTTP handler hit `gateway_timed_out=True` (`async_job_queue=False`).
+- **Last Week's Spend by Tenant:** `tenant_id` column present=`False`, tenant-attributed OTel spans=`0/9531`.
+- **Prompt Rollback:** Versioned prompt registry=`False` (`requires_git_revert_and_redeploy=True`).
+
