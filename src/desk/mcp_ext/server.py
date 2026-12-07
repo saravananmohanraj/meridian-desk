@@ -616,7 +616,26 @@ def create_http_app(read_token: str | None = None, write_token: str | None = Non
     async def healthz(_: Request) -> JSONResponse:
         return JSONResponse({"ok": True, "server": "meridian-ops", "protocol_version": PROTOCOL_VERSION, "mode": "stateless-http"})
 
-    return Starlette(routes=[Route("/mcp", endpoint=handle_mcp_http, methods=["POST", "GET"]), Route("/healthz", endpoint=healthz, methods=["GET"])])
+    async def index(_: Request) -> JSONResponse:
+        return JSONResponse(
+            {
+                "service": "Meridian Desk — Agentic Operations Platform",
+                "status": "online",
+                "protocol_version": PROTOCOL_VERSION,
+                "endpoints": {
+                    "health": "/healthz",
+                    "mcp_jsonrpc": "POST /mcp (Bearer token required)",
+                },
+            }
+        )
+
+    return Starlette(
+        routes=[
+            Route("/", endpoint=index, methods=["GET"]),
+            Route("/mcp", endpoint=handle_mcp_http, methods=["POST", "GET"]),
+            Route("/healthz", endpoint=healthz, methods=["GET"]),
+        ]
+    )
 
 
 def run_server(transport: str = "stdio", host: str = "127.0.0.1", port: int = 8765) -> None:
