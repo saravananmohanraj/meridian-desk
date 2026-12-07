@@ -1014,10 +1014,10 @@ _Executed: 2026-12-06 12:30:11_
 
 | Capstone Done-When Gate | Status | Verified Result |
 |---|---|---|
-| 1. 50-Concurrent-Session Load Test | Pass | `50` concurrent multi-tenant SSE sessions (`1/3` MCP nodes offline): **`0/50` errors (`0.0%`)**, **`0/50` tenant bleeds**, `p50=609.58ms`, `p95=613.0ms` (`<=500ms` target). |
+| 1. 50-Concurrent-Session Load Test | Pass | `50` concurrent multi-tenant SSE sessions (`1/3` MCP nodes offline): **`0/50` errors (`0.0%`)**, **`0/50` tenant bleeds**, `p50=643.07ms`, `p95=646.92ms` (`<=500ms` target). |
 | 2. Provider Failover Chaos Test | Pass | Killed `aws-bedrock` mid-traffic across `20` requests -> AI Gateway failed over to `anthropic-direct` (`15` failovers) with **`0` user-facing errors**. |
-| 3. Background Jobs Survive Worker Kills | Pass | Detached `POST /v1/jobs/submit` returned `202` in `7.17ms`; killed `worker-01` after shards `[0, 1, 2]` -> `worker-02` reclaimed expired lease and completed `[3, 4, 5]` (`6/6` verified, `0` duplicate shards). |
+| 3. Background Jobs Survive Worker Kills | Pass | Detached `POST /v1/jobs/submit` returned `202` in `7.59ms`; killed `worker-01` after shards `[0, 1, 2]` -> `worker-02` reclaimed expired lease and completed `[3, 4, 5]` (`6/6` verified, `0` duplicate shards). |
 | 4. Per-Tenant Cost Reports & Routing | Pass | `7`-day spend ledger tracked `4` tenants (`28 cheap / 52 strong`, `claude-haiku-4-5` vs `claude-sonnet-5-5`), tenant cache hits, and `429` budget cap enforcement. |
 | 5. Automated Cross-Tenant Isolation | Pass | Tenant A (`kaveri_heavy`) blocked from Tenant B's (`deccan_hydraulics`) vector docs (`403`), customer memories (`403`), jobs (`403`), spend (`403`), and LLM cache (`isolated=True`). |
-| 6. 1-Command Deploy Blocks Bad Releases | Pass | `desk deploy --broken-release-check` blocked bad prompt via CI eval gate (`exit_code=1`, kept `v1.0.0` live); verified `50%` canary + `7` shadow runs + `5.195ms` 1-step rollback. |
-| 7. Architecture, Runbook & Sampling | Pass | Shipped `ARCHITECTURE_CH15.md`, `ONCALL_RUNBOOK.md`, `litellm_config.yaml`, `docker-compose.prod.yml`; adaptive trace sampling retained `33.3%` with `0` PII across `14763` spans. |
+| 6. 1-Command Deploy Blocks Bad Releases | Pass | `desk deploy --broken-release-check` blocked bad prompt via CI eval gate (`exit_code=1`, kept `v1.0.0` live); verified `50%` canary + `7` shadow runs + `4.032ms` 1-step rollback. |
+| 7. Architecture, Runbook & Sampling | Pass | Shipped `ARCHITECTURE_CH15.md`, `ONCALL_RUNBOOK.md`, `litellm_config.yaml`, `docker-compose.prod.yml`; adaptive trace sampling retained `34.4%` with `0` PII across `17311` spans. |

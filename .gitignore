@@ -1,10 +1,36 @@
+# Secrets & Credentials
 .env
+.env.*
+!.env.example
 *hackathon*.csv
 *.pem
+*.key
+
+# Python & uv
 __pycache__/
+*.py[cod]
 .venv/
 *.egg-info/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+
+# Meridian Desk Runtime State (Keep seed data/orders.db, catalog.csv, policies/ tracked!)
 data/chroma/
 data/sessions/
 data/outbox/
 data/output/
+data/scratchpad/
+data/workflows.db
+data/workflows.db-*
+data/customer_memory.db
+data/customer_memory.db-*
+
+# SQLite WAL / Shared-Memory Lock Files
+*.db-wal
+*.db-shm
+*.db-journal
+
+# OS / Editor Noise
+.DS_Store
+Thumbs.db
